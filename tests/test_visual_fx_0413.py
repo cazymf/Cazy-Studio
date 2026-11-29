@@ -1,4 +1,7 @@
 import ast
+import os
+import types
+from typing import Callable
 import math
 import shutil
 import subprocess
@@ -91,6 +94,51 @@ class VisualFX(unittest.TestCase):
         self.assertIn('self._invalidate_monitor_fx()',methods['seek'])
         self.assertIn('self._invalidate_monitor_fx()',methods['_refresh_all'])
         self.assertIn('self._fx_preview_worker.close()',methods['on_close'])
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_quality_lab_actual_export_with_fx(self):
+        funcs={'render_quality','compare_images'}
+        scope=dict(ns)
+        scope.update(os=os,Callable=Callable,QualitySettings=object,
+            engine=types.SimpleNamespace(get_ffmpeg=lambda:FF,probe=lambda p:types.SimpleNamespace(kind='video',duration=4.,width=160,height=96,fps=10,has_audio=True)),
+            output_specs=lambda info,opts:(160,96,10),
+            _start_duration=lambda info,opts,sample:3. if sample else 4.,
+            _nvenc_codec=lambda encoder:False,
+            _run_ai_sequence=lambda *args:None,
+            _filter_chain=lambda *args,**kw:['format=yuv420p'],
+            _encode_options=lambda *args:['-c:v','libx264','-crf','15'],
+            _cazy_subprocess_flags=lambda:0,
+            RenderSpeedMeter=lambda:types.SimpleNamespace(describe=lambda *a:''),
+            _run=lambda cmd,*args,**kw:subprocess.run(cmd,check=True,capture_output=True,cwd=kw.get('cwd'),timeout=40),
+            __file__=str(source))
+        code=ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in funcs],type_ignores=[])
+        exec(compile(code,str(source),'exec'),scope)
+        opts=types.SimpleNamespace(validate=lambda:None,restoration_model='Off',motion_blur_mode='Temporal mix',
+            encoder='CPU x264',upscale='Lanczos',frame_method='Native / Duplicate',scratch_dir='',start=0.)
+        opts.clone=lambda:types.SimpleNamespace(**vars(opts))
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'input.mp4'
+            subprocess.run([FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=160x96:rate=10:duration=4','-f','lavfi','-i','sine=frequency=440:duration=4','-c:v','libx264','-c:a','aac','-shortest',str(p)],check=True)
+            stack=[{'name':'Cinematic Vignette','amount':100},{'name':'Advanced Bloom','amount':50},{'name':'3D LUT Import (.cube)','amount':50,'lut':str(self.lut(d))}]
+            def decoded(path):
+                return subprocess.check_output([FF,'-hide_banner','-loglevel','error','-i',str(path),'-frames:v','1','-f','rawvideo','-pix_fmt','rgb24','-'])
+            for sample in (True,False):
+                original=Path(d)/f'original_{sample}.mp4'
+                enhanced=Path(d)/f'enhanced_{sample}.mp4'
+                scope['render_quality'](str(p),str(original),opts,sample=sample)
+                scope['render_quality'](str(p),str(enhanced),opts,sample=sample,visual_fx_stack=stack)
+                a,b=decoded(original),decoded(enhanced)
+                self.assertEqual(len(a),len(b))
+                self.assertGreater(sum(abs(x-y) for x,y in zip(a,b))/len(a),2.)
+                self.assertTrue(subprocess.check_output([FF,'-hide_banner','-loglevel','error','-i',str(enhanced),'-map','0:a:0','-t','0.1','-f','s16le','-']))
+            a,b=scope['compare_images'](str(p),0.,opts,d,visual_fx_stack=stack)
+            self.assertNotEqual(decoded(a),decoded(b))
+    def test_quality_lab_fx_wiring(self):
+        ui=ast.parse((source.parent/'quality_ui.py').read_text(encoding='utf-8'))
+        lab=next(n for n in ui.body if isinstance(n,ast.ClassDef) and n.name=='QualityLab')
+        methods={n.name:ast.unparse(n) for n in lab.body if isinstance(n,ast.FunctionDef)}
+        for name in ('export','compare'):
+            self.assertIn('visual_fx_stack=fx_stack',methods[name])
+            self.assertIn('self._editor_fx_stack()',methods[name])
     def test_validation(self):
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'invalid'}])
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'Vibrance','amount':float('nan')}])
