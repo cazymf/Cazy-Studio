@@ -1,0 +1,52 @@
+import ast
+import math
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+source=Path(__file__).resolve().parents[1]/'source'/'quality_engine.py'
+tree=ast.parse(source.read_text(encoding='utf-8'))
+nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in
+    ('visual_fx_validate','visual_fx_graph','visual_fx_preview')) or
+    (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VISUAL_FX_NAMES' for t in n.targets))]
+ns=dict(math=math,Path=Path,shutil=shutil,subprocess=subprocess,tempfile=tempfile)
+exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),ns)
+FF=shutil.which('ffmpeg')
+
+class VisualFX(unittest.TestCase):
+    def lut(self,folder):
+        path=Path(folder)/"test's LUT.cube"
+        path.write_text('TITLE "Identity"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n',encoding='utf-8')
+        return path
+    def test_validation(self):
+        with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'invalid'}])
+        with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'Vibrance','amount':float('nan')}])
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(ns['visual_fx_graph']([{'name':'Vibrance','amount':0}],d),'')
+            self.assertEqual(ns['visual_fx_graph']([{'name':'Vibrance','enabled':False}],d),'')
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_all_effects_and_stack(self):
+        with tempfile.TemporaryDirectory() as d:
+            lut=self.lut(d)
+            stack=[{'name':n,'amount':55,'red':20,'green':-5,'blue':10,'lut':str(lut)} for n in ns['VISUAL_FX_NAMES']]
+            for effects in [[x] for x in stack]+[stack]:
+                graph=ns['visual_fx_graph'](effects,d)
+                p=subprocess.run([FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=s=160x96:r=5:d=0.4','-vf',graph,'-f','null','-'],
+                                 cwd=d,capture_output=True,timeout=45)
+                self.assertEqual(p.returncode,0,repr([x['name'] for x in effects])+': '+p.stderr.decode(errors='replace'))
+            graph=ns['visual_fx_graph'](stack,d)
+            self.assertNotIn(lut.name,graph)
+            self.assertLess(graph.index('cas='),graph.index('vibrance='))
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_ab_preview(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'source.mp4'
+            subprocess.run([FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=s=160x96:r=5:d=1','-c:v','libx264',str(path)],check=True)
+            a,b=ns['visual_fx_preview'](FF,str(path),.2,[{'name':'Cinematic Vignette','amount':100}],160,96)
+            self.assertTrue(a.startswith(b'\x89PNG'));self.assertTrue(b.startswith(b'\x89PNG'));self.assertNotEqual(a,b)
+            a,b=ns['visual_fx_preview'](FF,str(path),.2,[],160,96)
+            self.assertEqual(a,b)
+
+if __name__=='__main__':unittest.main()
