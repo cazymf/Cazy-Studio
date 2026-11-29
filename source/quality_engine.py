@@ -229,6 +229,41 @@ def fluid_gpu_sampling(source_fps,target_fps,quality):
     return extraction,extraction*2
 
 
+def fluid_scene_blend_guard(filters,cuts,sample_fps):
+    """Disable temporal mixing around detected hard cuts (including history)."""
+    if not cuts:return filters
+    result=[]
+    for item in filters:
+        if not item.startswith('tmix='):
+            result.append(item);continue
+        count=int(re.search(r'frames=(\d+)',item).group(1))
+        margin=(count+1)/float(sample_fps)
+        ranges=[]
+        for at in sorted(float(x) for x in cuts if math.isfinite(float(x)) and float(x)>=0):
+            lo=max(0.,at-1./sample_fps);hi=at+margin
+            if ranges and lo<=ranges[-1][1]:ranges[-1][1]=max(hi,ranges[-1][1])
+            else:ranges.append([lo,hi])
+        if len(ranges)>250:
+            # Avoid Windows command length limits; preserve clean unblended cuts.
+            continue
+        if ranges:
+            expression='+'.join(f'between(t,{lo:.6f},{hi:.6f})' for lo,hi in ranges)
+            item+=f":enable='not({expression})'"
+        result.append(item)
+    return result
+
+
+def fluid_detect_cuts(ff,path,start,duration,folder,cancel):
+    """Use FFmpeg scene scores on reduced-size source frames; times are clip-relative."""
+    target=Path(folder)/'fluid_cuts.txt'
+    _creative_run([str(ff),'-hide_banner','-loglevel','error','-nostdin','-ss',str(start),'-i',
+                   str(Path(path).resolve()),'-t',str(duration),'-an',
+                   '-vf',"scale=320:-2,select='gt(scene,0.35)',metadata=print:file=fluid_cuts.txt",
+                   '-f','null','-'],cancel=cancel,timeout=3600,cwd=folder)
+    if not target.is_file():return []
+    return [float(x) for x in re.findall(r'pts_time:([0-9.]+)',target.read_text(encoding='utf-8'))]
+
+
 def fluid_motion_filters(source_fps, target_fps, shutter, vectors=False):
     """Approximate a virtual exposure using native samples before decimation.
     Optional motion-compensated interpolation increases temporal sampling density.
@@ -260,7 +295,7 @@ def fluid_motion_filters(source_fps, target_fps, shutter, vectors=False):
 
 
 def _filter_chain(info: engine.MediaInfo, opts: QualitySettings, *,
-                  only_image=False, after_ai=False) -> list[str]:
+                  only_image=False, after_ai=False, scene_cuts=None) -> list[str]:
     w,h,fps = output_specs(info, opts)
     fs=[]
     if opts.denoise:
@@ -271,7 +306,10 @@ def _filter_chain(info: engine.MediaInfo, opts: QualitySettings, *,
     if not only_image:
         fluid=opts.motion_blur_mode.startswith('Cazy Fluid Motion')
         if fluid:
-            fs.extend(fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow')))
+            vectors=opts.motion_blur_mode.endswith('Optical Flow')
+            filters=fluid_motion_filters(info.fps,fps,opts.fluid_shutter,vectors)
+            sample_rate=max(240,int(math.ceil(info.fps*2))) if vectors else info.fps
+            fs.extend(fluid_scene_blend_guard(filters,scene_cuts,sample_rate))
         elif not after_ai and opts.frame_method=='Optical Flow' and info.fps > 0 and fps > info.fps + .4:
             fs.append(f'minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs')
         else:
@@ -880,6 +918,12 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
             progress(pct,stage_labels.get(stage,stage)+speed_meter.describe(stage,done,total),done,total)
     if progress:report(next(iter(stages)),0)
     with tempfile.TemporaryDirectory(prefix='cazy_quality_', dir=opts.scratch_dir or None) as td:
+        scene_cuts=[]
+        if opts.motion_blur_mode.startswith('Cazy Fluid Motion') and opts.fluid_scene_guard=='On':
+            if status:status('Detecting hard scene changes for exposure protection…')
+            if progress:progress(0.,'Detecting scene changes',None,None)
+            scene_cuts=fluid_detect_cuts(ff,path,opts.start,dur,td,cancel)
+            if status:status(f'Exposure protection: {len(scene_cuts)} detected scene changes')
         ai_seq=_run_ai_sequence(path,info,opts,w,h,fps,dur,td,root,status,cancel,report)
         if opts.motion_blur_mode.endswith('RIFE GPU') and not ai_seq:
             raise RuntimeError('GPU Fluid Motion did not produce an interpolated sequence.')
@@ -907,10 +951,10 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
                     effective_opts.frame_method='Native / Duplicate'
                     if status and fps>sequence_fps+.4:
                         status('Output uses repeated AI frames to hit target FPS; skipping unnecessary optical flow.')
-                vf=_filter_chain(intermediate,effective_opts)
+                vf=_filter_chain(intermediate,effective_opts,scene_cuts=scene_cuts)
             else:
                 cmd+=['-ss',f'{opts.start:.5f}','-t',f'{dur:.5f}','-i',path]
-                vf=_filter_chain(info,opts)
+                vf=_filter_chain(info,opts,scene_cuts=scene_cuts)
             cmd+=['-vf',','.join(vf),'-map','0:v:0', '-map',('1:a:0?' if ai_seq else '0:a:0?'),
                   '-r',str(fps),'-fps_mode','cfr',
                   *_encode_options(opts,software)]
