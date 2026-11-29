@@ -395,6 +395,7 @@ class Studio(tk.Tk):
             if first_clip and info.kind=='video':
                 self.project.width,self.project.height,self.project.fps=preview_tools.source_project_format(
                     info.width,info.height,info.fps)
+            self._music_selected=-1
             self.selected=len(self.project.clips)-1
             self.seek(self.project.position_of(self.selected))
             self._refresh_all()
@@ -423,10 +424,15 @@ class Studio(tk.Tk):
 
     def _set_editor_music(self,p,reset_offset=False):
         p=str(p)
+        try:
+            length=float(engine.probe(p).duration)
+            if not math.isfinite(length) or length<=0:raise ValueError('Audio duration unavailable')
+        except Exception as exc:
+            messagebox.showerror('Music import',str(exc),parent=self);return
         self._snapshot()
         self.project.music_path=p
         self.project.music_offset=0.0
-        self.project._cazy_music_segments=[{'path':p,'position':0.,'start':0.,'duration':float(engine.probe(p).duration),'volume':float(self.project.music_volume),'fade_in':0.,'fade_out':0.}]
+        self.project._cazy_music_segments=[{'path':p,'position':0.,'start':0.,'duration':length,'volume':float(self.project.music_volume),'fade_in':0.,'fade_out':0.}]
         self._music_selected=0
         self.selected=-1
         if p not in self.media_paths:
@@ -527,8 +533,8 @@ class Studio(tk.Tk):
         if not segments:return
         idx=getattr(self,'_music_selected',-1)
         if not 0<=idx<len(segments):idx=0
-        self._music_selected=idx
         item=segments[idx]
+        self._music_selected=idx
         self._label(self.inspect_content,Path(item['path']).name[:35],9,MUTED).pack(anchor='w',pady=8)
         self._music_vars={}
         for key,label in [('position','Timeline position (s)'),('start','Source trim in (s)'),('duration','Duration (s)'),('volume','Volume (0–2; 0 = mute)'),('fade_in','Fade in (s)'),('fade_out','Fade out (s)')]:
@@ -661,7 +667,7 @@ class Studio(tk.Tk):
         c.create_rectangle(0,0,68,176,fill='#141d2d',outline='')
         c.create_text(10,88,text='VIDEO',anchor='w',fill=ACCENT2,font=('Segoe UI',9,'bold'))
         c.create_text(10,156,text='MUSIC',anchor='w',fill=MUTED,font=('Segoe UI',9,'bold'))
-        total=max(15,self.project.duration)
+        total=max(15,self.project.duration,music_end)
         if total<40:step=5
         elif total<120:step=10
         elif total<360:step=30
@@ -733,7 +739,7 @@ class Studio(tk.Tk):
                 for i,c in enumerate(self.project.clips):
                     left=t0+self.project.position_of(i)*pps
                     right=left+c.duration*pps
-                    if c.kind=='video' and left<=x<=right+8:
+                    if c.kind=='video' and abs(x-right)<=8:
                         idx=i;clip=c
                         self._timeline_edit=('speed',i,'speed',x,pps,(c.duration,c.speed),False)
                         break
