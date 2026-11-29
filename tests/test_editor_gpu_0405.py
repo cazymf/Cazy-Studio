@@ -14,7 +14,7 @@ APP=Path(__file__).resolve().parents[1]/'source'/'app.py'
 TREE=ast.parse(APP.read_text(encoding='utf-8'))
 NAMES={'_editor_encode_args','_editor_cuda_eligible','_editor_clip_command',
        '_editor_fast_render','_editor_ai_base_fps','_render_editor_pipeline',
-       '_preview_atempo','_preview_ffmpeg','_preview_zero_frames','_build_preview_audio'}
+       '_preview_atempo','_preview_ffmpeg','_preview_zero_frames','_build_preview_audio','_editor_track_audio','_editor_wave_peaks'}
 nodes=[n for n in TREE.body if isinstance(n,ast.FunctionDef) and n.name in NAMES]
 nodes += [n for n in TREE.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and (t.id.startswith('_PREVIEW_AUDIO_') or t.id=='_EDITOR_RENDER_MODES') for t in n.targets)]
 import wave
