@@ -3543,17 +3543,18 @@ def visual_fx_graph(stack,folder):
             f=f"curves=all='0/0 0.25/{low:.5f} 0.75/{high:.5f} 1/1'"
         elif name=='Chromatic Aberration':
             shift=max(1,round(a*6));f=f'format=gbrp,rgbashift=rh={shift}:bh={-shift}:edge=smear'
-        elif name=='Cinematic Vignette':f=f'vignette=angle={.12+a*.95:.5f}'
+        elif name=='Cinematic Vignette':f=f'vignette=angle={a*.55:.5f}'
         elif name=='Film Grain':f=f'noise=alls={max(1,round(a*22))}:allf=t+u'
         elif name in ('Advanced Bloom','Anamorphic Glow'):
             # Highlight-only glow, not a global soft-focus filter.
             sig=max(1.,a*15.)
             blur=(f'gblur=sigma={sig:.4f}' if name=='Advanced Bloom' else
                   f'gblur=sigma={max(3.,a*45.):.4f}:sigmaV={max(.5,a*2.):.4f}')
-            # RGB threshold each channel; screen composite softly preserves bright detail.
+            # Explicit screen interpolation from the original, not FFmpeg mode opacity
+            # (which weights the first input and previously darkened the base).
             extract="lutrgb=r='max(0,(val-150)*2.2)':g='max(0,(val-150)*2.2)':b='max(0,(val-150)*2.2)'"
             f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]'+extract+','+blur+
-               f'[fx{i}glow];[fx{i}glow][fx{i}base]blend=all_mode=screen:all_opacity={a*.8:.4f}')
+               f"[fx{i}glow];[fx{i}base][fx{i}glow]blend=all_expr='A+(255-A)*B/255*{a*.65:.4f}'")
         elif name=='Cinematic Depth of Field':
             # Fixed center focus, not AI depth or subject segmentation.
             expr=f"min(1,max(0,(sqrt(pow((X-W/2)/(W/2),2)+pow((Y-H/2)/(H/2),2))-0.28)*{a*2.2:.4f}))"
