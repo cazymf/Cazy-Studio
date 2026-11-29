@@ -248,7 +248,11 @@ def fluid_scene_blend_guard(filters,cuts,sample_fps):
             continue
         if ranges:
             expression='+'.join(f'between(t,{lo:.6f},{hi:.6f})' for lo,hi in ranges)
-            item+=f":enable='not({expression})'"
+            # Keep tmix running continuously: disabling it freezes its history.
+            # Blend selects the untouched input at cuts while history advances.
+            item=("split=2[cazy_original][cazy_mix];[cazy_mix]"+item+
+                  "[cazy_blended];[cazy_original][cazy_blended]"+
+                  f"blend=all_mode=normal:all_opacity=0:enable='not({expression})'")
         result.append(item)
     return result
 
