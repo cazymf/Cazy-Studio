@@ -9,8 +9,8 @@ from pathlib import Path
 source=Path(__file__).resolve().parents[1]/'source'/'quality_engine.py'
 tree=ast.parse(source.read_text(encoding='utf-8'))
 nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in
-    ('visual_fx_validate','visual_fx_graph','visual_fx_preview')) or
-    (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VISUAL_FX_NAMES' for t in n.targets))]
+    ('visual_fx_validate','visual_fx_graph','visual_fx_preview','visual_fx_profile')) or
+    (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('VISUAL_FX_NAMES','VISUAL_FX_PROFILES') for t in n.targets))]
 ns=dict(math=math,Path=Path,shutil=shutil,subprocess=subprocess,tempfile=tempfile)
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),ns)
 FF=shutil.which('ffmpeg')
@@ -20,6 +20,27 @@ class VisualFX(unittest.TestCase):
         path=Path(folder)/"test's LUT.cube"
         path.write_text('TITLE "Identity"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n',encoding='utf-8')
         return path
+    def test_profiles(self):
+        names=ns['VISUAL_FX_PROFILES']
+        self.assertEqual(len(names),8)
+        self.assertEqual(ns['visual_fx_profile']('Off / Original'),[])
+        for name in names:
+            stack=ns['visual_fx_profile'](name)
+            if stack:
+                original=stack[0]['amount']
+                stack[0]['amount']=0
+                self.assertEqual(ns['visual_fx_profile'](name)[0]['amount'],original)
+        with self.assertRaises(ValueError):ns['visual_fx_profile']('Unknown')
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_render_all_profiles(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ns['VISUAL_FX_PROFILES']:
+                stack=ns['visual_fx_profile'](name)
+                graph=ns['visual_fx_graph'](stack,d)
+                if not graph:continue
+                p=subprocess.run([FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=s=160x96:r=5:d=0.4','-vf',graph,'-f','null','-'],
+                                 cwd=d,capture_output=True,timeout=45)
+                self.assertEqual(p.returncode,0,name+': '+p.stderr.decode(errors='replace'))
     def test_validation(self):
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'invalid'}])
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'Vibrance','amount':float('nan')}])
