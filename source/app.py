@@ -1323,6 +1323,8 @@ class Studio(tk.Tk):
         update_center.open_update_center(self)
 
     def open_quality_lab(self, selected_preset=None, source_path=None):
+        editor_context=self.active_section=='editor' and source_path is None
+        fx_provider=(lambda: getattr(self.project,'_cazy_visual_fx',[])) if editor_context else None
         # Opening Quality Lab from AutoDirector must show its selected recipe,
         # rather than the last-used or hardcoded default settings.
         if selected_preset is None and self.active_section == 'autodirector':
@@ -1334,6 +1336,12 @@ class Studio(tk.Tk):
         if self.quality_lab_window is not None:
             try:
                 if self.quality_lab_window.winfo_exists():
+                    self.quality_lab_window.set_editor_fx_provider(fx_provider)
+                    if editor_context and 0<=self.selected<len(self.project.clips) and self.project.clips[self.selected].kind=='video':
+                        clip=self.project.clips[self.selected]
+                        self.quality_lab_window.timeline_clip=copy.deepcopy(clip)
+                        self.quality_lab_window.use_timeline_trim.set(True)
+                        self.quality_lab_window.load_path(clip.path)
                     if source_path and Path(source_path).is_file():
                         self.quality_lab_window.load_path(source_path)
                     if selected_preset and selected_preset != 'Use last-used settings':
@@ -1353,7 +1361,7 @@ class Studio(tk.Tk):
                 if engine.kind_for(p)=='video' and os.path.isfile(p):
                     preferred=p;break
         self.quality_lab_window=quality_ui.QualityLab(
-            self,preferred,timeline_clip=timeline_clip,selected_preset=selected_preset)
+            self,preferred,timeline_clip=timeline_clip,selected_preset=selected_preset,editor_fx_provider=fx_provider)
 
     def _close_cached_capture(self):
         # A worker thread owns the video capture. Never release it on the UI thread.
