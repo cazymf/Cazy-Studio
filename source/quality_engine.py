@@ -3489,3 +3489,119 @@ def render_restored_quality(path, output, opts, status=None, cancel=None,
             if staging.exists(): staging.unlink()
     report(100, 'Restoration export complete')
     return str(destination)
+
+
+# ---- Normal Editor Visual FX: shared FFmpeg graph for preview and export ----
+VISUAL_FX_NAMES=('Contrast Adaptive Sharpening','Advanced Bloom','Anamorphic Glow',
+    'Clarity & Texture Enhancement','Debanding','Vibrance','RGB Color Curves',
+    'Highlights & Shadows','3D LUT Import (.cube)','Chromatic Aberration',
+    'Cinematic Vignette','Film Grain','Cinematic Depth of Field')
+
+def visual_fx_validate(stack):
+    if not isinstance(stack,list) or len(stack)>24:raise ValueError('Use at most 24 visual effects.')
+    clean=[]
+    for raw in stack:
+        if not isinstance(raw,dict) or raw.get('name') not in VISUAL_FX_NAMES:
+            raise ValueError('Unknown visual effect')
+        item={'name':raw['name'],'enabled':bool(raw.get('enabled',True))}
+        for key,default,lo,hi in [('amount',50,0,100),('red',0,-100,100),('green',0,-100,100),
+                ('blue',0,-100,100),('shadows',20,-100,100),('highlights',-10,-100,100)]:
+            value=float(raw.get(key,default))
+            if not math.isfinite(value) or not lo<=value<=hi:raise ValueError('Invalid '+key)
+            item[key]=value
+        item['lut']=str(raw.get('lut',''))
+        if item['name']=='3D LUT Import (.cube)' and item['enabled'] and item['amount']>0:
+            file=Path(item['lut'])
+            if file.suffix.lower()!='.cube' or not file.is_file() or file.stat().st_size>32*1024*1024:
+                raise ValueError('Choose a valid .cube LUT file (up to 32 MB).')
+        clean.append(item)
+    return clean
+
+def visual_fx_graph(stack,folder):
+    """One video input and output. User-controlled filenames never enter graph syntax."""
+    items=visual_fx_validate(stack)
+    stages=[]
+    for i,item in enumerate(items):
+        a=item['amount']/100.
+        if not item['enabled'] or a<=0:continue
+        name=item['name']
+        if name=='Contrast Adaptive Sharpening':f=f'cas=strength={a:.4f}'
+        elif name=='Clarity & Texture Enhancement':f=f'unsharp=9:9:{a*.75:.4f}:5:5:0,unsharp=3:3:{a*.45:.4f}:3:3:0'
+        elif name=='Debanding':
+            t=.004+a*.035
+            f=f'deband=1thr={t:.5f}:2thr={t:.5f}:3thr={t:.5f}:range={int(8+a*16)}'
+        elif name=='Vibrance':f=f'vibrance=intensity={a*.8:.4f}'
+        elif name=='RGB Color Curves':
+            curves=[]
+            for label,key in [('r','red'),('g','green'),('b','blue')]:
+                mid=.5+.32*item[key]/100.*a
+                curves.append(f"{label}='0/0 0.5/{mid:.5f} 1/1'")
+            f='curves='+':'.join(curves)
+        elif name=='Highlights & Shadows':
+            low=.25+.20*item['shadows']/100.*a
+            high=.75+.20*item['highlights']/100.*a
+            f=f"curves=all='0/0 0.25/{low:.5f} 0.75/{high:.5f} 1/1'"
+        elif name=='Chromatic Aberration':
+            shift=max(1,round(a*6));f=f'format=gbrp,rgbashift=rh={shift}:bh={-shift}:edge=smear'
+        elif name=='Cinematic Vignette':f=f'vignette=angle={.12+a*.95:.5f}'
+        elif name=='Film Grain':f=f'noise=alls={max(1,round(a*22))}:allf=t+u'
+        elif name in ('Advanced Bloom','Anamorphic Glow'):
+            # Highlight-only glow, not a global soft-focus filter.
+            sig=max(1.,a*15.)
+            blur=(f'gblur=sigma={sig:.4f}' if name=='Advanced Bloom' else
+                  f'gblur=sigma={max(3.,a*45.):.4f}:sigmaV={max(.5,a*2.):.4f}')
+            # RGB threshold each channel; screen composite softly preserves bright detail.
+            extract="lutrgb=r='max(0,(val-150)*2.2)':g='max(0,(val-150)*2.2)':b='max(0,(val-150)*2.2)'"
+            f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]'+extract+','+blur+
+               f'[fx{i}glow];[fx{i}glow][fx{i}base]blend=all_mode=screen:all_opacity={a*.8:.4f}')
+        elif name=='Cinematic Depth of Field':
+            # Fixed center focus, not AI depth or subject segmentation.
+            expr=f"min(1,max(0,(sqrt(pow((X-W/2)/(W/2),2)+pow((Y-H/2)/(H/2),2))-0.28)*{a*2.2:.4f}))"
+            f=(f'format=yuv444p,split=2[fx{i}base][fx{i}src];[fx{i}src]gblur=sigma={max(1.,a*18.):.4f}[fx{i}blur];'
+               f"[fx{i}base][fx{i}blur]blend=all_expr='A*(1-{expr})+B*{expr}'")
+        elif name=='3D LUT Import (.cube)':
+            filename=f'cazy_fx_{i}.cube'
+            target=Path(folder)/filename
+            source=Path(item['lut']).resolve()
+            if source!=target.resolve():shutil.copyfile(source,target)
+            f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]lut3d=file={filename}:interp=tetrahedral'
+               f'[fx{i}lut];[fx{i}lut][fx{i}base]blend=all_mode=normal:all_opacity={a:.4f}')
+        else:raise ValueError('Unsupported visual effect')
+        stages.append(f)
+    return ','.join(stages+['format=yuv420p']) if stages else ''
+
+def visual_fx_render(ff,source,output,stack,cancel=None,progress=None,encoder='Auto / NVIDIA NVENC',crf=17):
+    source=str(Path(source).resolve());output=str(Path(output).resolve())
+    if source==output:raise ValueError('Visual FX output must differ from source.')
+    info=engine.probe(source)
+    with tempfile.TemporaryDirectory(prefix='cazy_fx_') as folder:
+        graph=visual_fx_graph(stack,folder)
+        if not graph:raise ValueError('Enable at least one visual effect.')
+        binary,hw,_=_select_nvenc_ffmpeg(ff,encoder,cancel=cancel) if encoder!='CPU x264' else (ff,False,'')
+        for hardware in ((True,False) if hw else (False,)):
+            codec=['-c:v','h264_nvenc','-preset','p6','-rc','vbr','-cq',str(crf),'-b:v','0'] if hardware else ['-c:v','libx264','-preset','medium','-crf',str(crf)]
+            cmd=[str(binary),'-hide_banner','-loglevel','error','-nostdin','-y','-i',source,
+                 '-map','0:v:0','-map','0:a?','-vf',graph,*codec,'-pix_fmt','yuv420p','-c:a','copy','-movflags','+faststart',output]
+            try:
+                _run(cmd,None,cancel,cwd=folder,ffmpeg_duration=info.duration,ffmpeg_fps=info.fps,on_progress=progress)
+                if not Path(output).is_file() or Path(output).stat().st_size<512:raise RuntimeError('FX export was not produced')
+                return output
+            except RuntimeError:
+                if not hardware or (cancel is not None and cancel.is_set()):raise
+
+def visual_fx_preview(ff,path,source_time,stack,width,height):
+    """Render both sides from the same decoded frame; preview is still-frame only."""
+    path=str(Path(path).resolve());width=max(2,int(width)//2*2);height=max(2,int(height)//2*2)
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with tempfile.TemporaryDirectory(prefix='cazy_fx_preview_') as folder:
+        base=[str(ff),'-hide_banner','-loglevel','error','-nostdin']
+        shape=f'scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+        first=subprocess.run(base+['-ss',str(max(0.,source_time)),'-i',path,'-vf',shape,'-frames:v','1','-f','image2pipe','-vcodec','png','-'],
+                             capture_output=True,timeout=30,creationflags=flags)
+        if first.returncode or not first.stdout:raise RuntimeError(first.stderr.decode('utf-8','replace')[-600:] or 'No preview frame')
+        graph=visual_fx_graph(stack,folder)
+        if not graph:return first.stdout,first.stdout
+        second=subprocess.run(base+['-f','image2pipe','-vcodec','png','-i','-','-vf',graph,'-frames:v','1','-f','image2pipe','-vcodec','png','-'],
+                              input=first.stdout,capture_output=True,timeout=45,cwd=folder,creationflags=flags)
+        if second.returncode or not second.stdout:raise RuntimeError(second.stderr.decode('utf-8','replace')[-800:] or 'No enhanced preview')
+        return first.stdout,second.stdout
