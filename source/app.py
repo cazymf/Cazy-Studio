@@ -8,6 +8,7 @@ import shutil
 import wave
 import json
 import hashlib
+import math
 import random
 import tempfile
 import os
@@ -280,6 +281,7 @@ class Studio(tk.Tk):
         self.timeline.configure(xscrollcommand=sb.set)
         self.timeline.bind('<Button-1>',self._timeline_click)
         self.timeline.bind('<B1-Motion>',self._timeline_drag)
+        self.timeline.bind('<ButtonRelease-1>',self._timeline_release)
         self.timeline.bind('<Configure>',lambda _:self._draw_timeline())
         self.timeline.bind('<Button-3>',self._right_click_timeline)
 
@@ -348,6 +350,7 @@ class Studio(tk.Tk):
         if self.project.clips and not messagebox.askyesno('New project','Start a new project? Unsaved changes will be lost.'):
             return
         self.project=engine.Project()
+        self._music_selected=-1
         self.project_file=None
         self.selected=-1
         self.playhead=0
@@ -380,10 +383,7 @@ class Studio(tk.Tk):
             return
         path=self.media_paths[sel[0]]
         if engine.kind_for(path)=='audio':
-            self._snapshot()
-            self.project.music_path=path
-            self._refresh_all()
-            self.status_var.set('Added background music: '+Path(path).name)
+            self._set_editor_music(path,reset_offset=True)
             return
         try:
             info=engine.probe(path)
@@ -395,6 +395,7 @@ class Studio(tk.Tk):
             if first_clip and info.kind=='video':
                 self.project.width,self.project.height,self.project.fps=preview_tools.source_project_format(
                     info.width,info.height,info.fps)
+            self._music_selected=-1
             self.selected=len(self.project.clips)-1
             self.seek(self.project.position_of(self.selected))
             self._refresh_all()
@@ -423,10 +424,17 @@ class Studio(tk.Tk):
 
     def _set_editor_music(self,p,reset_offset=False):
         p=str(p)
+        try:
+            length=float(engine.probe(p).duration)
+            if not math.isfinite(length) or length<=0:raise ValueError('Audio duration unavailable')
+        except Exception as exc:
+            messagebox.showerror('Music import',str(exc),parent=self);return
         self._snapshot()
         self.project.music_path=p
-        if reset_offset:
-            self.project.music_offset=0.0
+        self.project.music_offset=0.0
+        self.project._cazy_music_segments=[{'path':p,'position':0.,'start':0.,'duration':length,'volume':float(self.project.music_volume),'fade_in':0.,'fade_out':0.}]
+        self._music_selected=0
+        self.selected=-1
         if p not in self.media_paths:
             self.media_paths.append(p)
             self.media_list.insert('end','♫  '+Path(p).name[:32])
@@ -465,6 +473,12 @@ class Studio(tk.Tk):
     def _show_inspector(self):
         for ch in self.inspect_content.winfo_children():ch.destroy()
         self.inspect_content.grid_columnconfigure(1,weight=1)
+        if getattr(self,'_music_selected',-1)>=0:
+            segments=self._music_segments()
+            if self._music_selected<len(segments):
+                self._music_inspector()
+                return
+            self._music_selected=-1
         if self.selected < 0 or self.selected>=len(self.project.clips):
             self._label(self.inspect_content,'No clip selected',11,MUTED).pack(anchor='w',pady=14)
             self._label(self.inspect_content,'Tip: double-click media to add it,\nthen click a clip on the timeline.',9,MUTED).pack(anchor='w')
@@ -498,35 +512,62 @@ class Studio(tk.Tk):
             except Exception:pass
 
 
+    def _music_segments(self):
+        segments=getattr(self.project,'_cazy_music_segments',None)
+        if segments is None:
+            if not self.project.music_path:return []
+            try: length=float(engine.probe(self.project.music_path).duration)
+            except Exception: length=max(.01,self.project.duration-self.project.music_offset)
+            segments=[{'path':self.project.music_path,'position':float(self.project.music_offset),
+                       'start':0.,'duration':length,'volume':float(self.project.music_volume),
+                       'fade_in':0.,'fade_out':0.}]
+            self.project._cazy_music_segments=segments
+        return segments
+
     def _music_inspector(self):
-        music=self.project.music_path
-        self._label(self.inspect_content,'BACKGROUND MUSIC',10,ACCENT2,True).pack(anchor='w')
-        self._label(self.inspect_content,Path(music).name[:32] if music else 'Not set',9,MUTED).pack(anchor='w',pady=(5,13))
+        segments=self._music_segments()
+        self._label(self.inspect_content,'MUSIC CLIP',10,ACCENT2,True).pack(anchor='w')
         self._button(self.inspect_content,'Choose Audio',self.pick_music,small=True).pack(anchor='w')
         self._button(self.inspect_content,'Random Shared Song',self.pick_random_music,small=True).pack(anchor='w',pady=3)
         self._button(self.inspect_content,'Music Hunter',self.open_editor_music_hunter,small=True).pack(anchor='w')
-        if music:
-            box=tk.Frame(self.inspect_content,bg=CARD)
-            box.pack(fill='x',pady=(10,0))
-            self.mv=tk.StringVar(value=f'{self.project.music_volume:.2f}')
-            self.mo=tk.StringVar(value=f'{self.project.music_offset:.2f}')
-            self._label(box,'Music volume (0–2)',9,MUTED).pack(anchor='w')
-            ttk.Entry(box,textvariable=self.mv,style='Field.TEntry').pack(fill='x',pady=3)
-            self._label(box,'Start offset (seconds)',9,MUTED).pack(anchor='w',pady=(7,0))
-            ttk.Entry(box,textvariable=self.mo,style='Field.TEntry').pack(fill='x',pady=3)
-            self._button(box,'Apply Music Settings',self.apply_music,small=True).pack(fill='x',pady=(9,5))
-            self._button(box,'Remove Background Music',self.remove_music,small=True).pack(fill='x')
+        if not segments:return
+        idx=getattr(self,'_music_selected',-1)
+        if not 0<=idx<len(segments):idx=0
+        item=segments[idx]
+        self._music_selected=idx
+        self._label(self.inspect_content,Path(item['path']).name[:35],9,MUTED).pack(anchor='w',pady=8)
+        self._music_vars={}
+        for key,label in [('position','Timeline position (s)'),('start','Source trim in (s)'),('duration','Duration (s)'),('volume','Volume (0–2; 0 = mute)'),('fade_in','Fade in (s)'),('fade_out','Fade out (s)')]:
+            self._label(self.inspect_content,label,9,MUTED).pack(anchor='w')
+            v=tk.StringVar(value=f"{item[key]:.3f}")
+            self._music_vars[key]=v
+            ttk.Entry(self.inspect_content,textvariable=v,style='Field.TEntry').pack(fill='x',pady=2)
+        self._button(self.inspect_content,'Apply Music Settings',self.apply_music,small=True).pack(fill='x',pady=5)
+        self._button(self.inspect_content,'Split at Playhead',self.split_at_playhead,small=True).pack(fill='x',pady=3)
+        self._button(self.inspect_content,'Remove Music Clip',self.remove_music,small=True).pack(fill='x')
 
     def apply_music(self):
         try:
-            vol=float(self.mv.get()); off=float(self.mo.get())
-            if not 0<=vol<=2 or not 0<=off<=self.project.duration+3600: raise ValueError('Invalid volume or offset.')
-            self._snapshot(); self.project.music_volume=vol;self.project.music_offset=off
-            self._draw_timeline(); self.status_var.set('Music settings applied.')
-        except ValueError as e:messagebox.showerror('Music settings',str(e))
+            item=self._music_segments()[self._music_selected]
+            vals={k:float(v.get()) for k,v in self._music_vars.items()}
+            if not all(math.isfinite(x) for x in vals.values()) or any(x<0 for x in vals.values()) or not 0<=vals['volume']<=2 or vals['duration']<.01:
+                raise ValueError('Invalid music settings.')
+            if vals['start']+vals['duration']>engine.probe(item['path']).duration+.02:
+                raise ValueError('Music trim exceeds source duration.')
+            if vals['fade_in']+vals['fade_out']>vals['duration']:
+                raise ValueError('Fades exceed clip duration.')
+            self._snapshot();item.update(vals);self._refresh_all()
+            self.status_var.set('Music settings applied.')
+        except Exception as exc:messagebox.showerror('Music settings',str(exc))
 
     def remove_music(self):
-        self._snapshot();self.project.music_path='';self._refresh_all()
+        segments=self._music_segments()
+        idx=getattr(self,'_music_selected',-1)
+        if not 0<=idx<len(segments):return
+        self._snapshot();segments.pop(idx)
+        self._music_selected=-1
+        self.project.music_path=segments[0]['path'] if segments else ''
+        self._refresh_all()
 
     def natural_slow_motion(self):
         if self.selected<0:return
@@ -563,6 +604,8 @@ class Studio(tk.Tk):
         except Exception as exc:messagebox.showerror('Invalid clip settings',str(exc))
 
     def remove_clip(self):
+        if getattr(self,'_music_selected',-1)>=0:
+            self.remove_music();return
         if self.selected < 0 or self.selected >= len(self.project.clips): return
         self._snapshot();self.project.clips.pop(self.selected)
         self.selected=min(self.selected,len(self.project.clips)-1)
@@ -584,6 +627,19 @@ class Studio(tk.Tk):
         self.selected=j;self._refresh_all()
 
     def split_at_playhead(self):
+        mi=getattr(self,'_music_selected',-1)
+        if mi>=0:
+            segments=self._music_segments()
+            if mi>=len(segments):return
+            item=segments[mi];cut=self.playhead-item['position']
+            if not .01<cut<item['duration']-.01:return
+            self._snapshot()
+            right=dict(item,position=item['position']+cut,start=item['start']+cut,duration=item['duration']-cut,fade_in=0.)
+            item['duration']=cut;item['fade_out']=0.
+            item['fade_in']=min(item['fade_in'],cut)
+            right['fade_out']=min(right['fade_out'],right['duration'])
+            segments.insert(mi+1,right);self._music_selected=mi+1
+            self._refresh_all();return
         idx, c,local=self.project.clip_at(self.playhead)
         if c is None:return
         self._snapshot()
@@ -604,13 +660,14 @@ class Studio(tk.Tk):
         c=canvas
         c.delete('all')
         t0,pps=self._timeline_params()
-        w=max(c.winfo_width(),int(t0 + max(self.project.duration,15)*pps+50))
+        music_end=max((m['position']+m['duration'] for m in self._music_segments()),default=0.)
+        w=max(c.winfo_width(),int(t0 + max(self.project.duration,music_end,15)*pps+50))
         c.configure(scrollregion=(0,0,w,176))
         c.create_rectangle(0,0,w,176,fill='#0c1423',outline='')
         c.create_rectangle(0,0,68,176,fill='#141d2d',outline='')
         c.create_text(10,88,text='VIDEO',anchor='w',fill=ACCENT2,font=('Segoe UI',9,'bold'))
         c.create_text(10,156,text='MUSIC',anchor='w',fill=MUTED,font=('Segoe UI',9,'bold'))
-        total=max(15,self.project.duration)
+        total=max(15,self.project.duration,music_end)
         if total<40:step=5
         elif total<120:step=10
         elif total<360:step=30
@@ -633,10 +690,13 @@ class Studio(tk.Tk):
             if cw>80:
                 c.create_text(x+8,92,anchor='w',text=f'{clip.duration:.1f}s  •  {clip.speed:g}×',fill='#c6d4ec',font=('Segoe UI',9))
             x+=cw
-        if self.project.music_path:
-            mx=t0+self.project.music_offset*pps
-            c.create_rectangle(mx,139,t0+self.project.duration*pps,169,fill='#1b655d',outline='#6ce3c2')
-            c.create_text(mx+8,154,text='♫ '+Path(self.project.music_path).name[:70],fill='#d6fff2',anchor='w',font=('Segoe UI',10))
+        for i,item in enumerate(self._music_segments()):
+            mx=t0+item['position']*pps
+            ex=mx+item['duration']*pps
+            active=i==getattr(self,'_music_selected',-1)
+            c.create_rectangle(mx,139,ex,169,fill='#247c70' if active else '#1b655d',outline='#6ce3c2',width=2 if active else 1)
+            if ex-mx>45:
+                c.create_text(mx+5,154,text=('♫ '+Path(item['path']).name)[:max(3,int((ex-mx)/8))],fill='#d6fff2',anchor='w',font=('Segoe UI',9))
         px=t0+self.playhead*pps
         c.create_line(px,24,px,173,fill=YELLOW,width=2,tags=('playhead',))
         c.create_polygon(px-7,23,px+7,23,px,36,fill=YELLOW,outline='',tags=('playhead',))
@@ -656,24 +716,82 @@ class Studio(tk.Tk):
         return max(0,min(self.project.duration,(self.timeline.canvasx(x)-t0)/pps))
 
     def _timeline_click(self,event):
-        t=self._time_at_canvas_x(event.x)
-        self.seek(t)
+        self._timeline_edit=None
+        t0,pps=self._timeline_params()
+        x=self.timeline.canvasx(event.x)
+        t=max(0.,(x-t0)/pps)
+        if 133<=event.y<=173:
+            self.selected=-1
+            self._music_selected=-1
+            for i,item in reversed(list(enumerate(self._music_segments()))):
+                left=t0+item['position']*pps;right=left+item['duration']*pps
+                if left-2<=x<=right+2:
+                    self._music_selected=i
+                    mode='left' if abs(x-left)<=7 else 'right' if abs(x-right)<=7 else 'move'
+                    self._timeline_edit=('music',i,mode,x,pps,dict(item),False)
+                    break
+            self.seek(min(t,self.project.duration));self._show_inspector();self._draw_timeline()
+            return
+        self._music_selected=-1
         if 43<=event.y<=123:
-            idx,clip,_=self.project.clip_at(t)
-            if idx!=self.selected:
-                self.selected=idx
-                self._show_inspector()
-                self._draw_timeline()
+            idx,clip,_=self.project.clip_at(min(t,self.project.duration))
+            if event.state & 0x4:
+                for i,c in enumerate(self.project.clips):
+                    left=t0+self.project.position_of(i)*pps
+                    right=left+c.duration*pps
+                    if c.kind=='video' and abs(x-right)<=8:
+                        idx=i;clip=c
+                        self._timeline_edit=('speed',i,'speed',x,pps,(c.duration,c.speed),False)
+                        break
+            self.selected=idx
+            self.seek(min(t,self.project.duration));self._show_inspector();self._draw_timeline()
+        else:
+            self.seek(min(t,self.project.duration))
 
     def _timeline_drag(self,event):
-        self.seek(self._time_at_canvas_x(event.x))
+        edit=getattr(self,'_timeline_edit',None)
+        if not edit:
+            self.seek(self._time_at_canvas_x(event.x));return
+        kind,i,mode,x,pps,original,changed=edit
+        delta=(self.timeline.canvasx(event.x)-x)/pps
+        if not changed:
+            if abs(delta)*pps<3:return
+            self._snapshot()
+            self._timeline_edit=(*edit[:-1],True)
+        if kind=='speed':
+            clip=self.project.clips[i]
+            duration,speed=original
+            clip.speed=max(.1,min(4.,duration*speed/max(.001,duration+delta)))
+            self.status_var.set(f'Rate stretch: {clip.speed:.3f}×  |  {clip.duration:.2f}s')
+        else:
+            item=self._music_segments()[i]
+            if mode=='move':item['position']=max(0.,original['position']+delta)
+            elif mode=='left':
+                shift=max(-min(original['position'],original['start']),min(original['duration']-.01,delta))
+                item.update(position=original['position']+shift,start=original['start']+shift,duration=original['duration']-shift)
+            else:
+                try:limit=engine.probe(item['path']).duration-original['start']
+                except Exception:limit=original['duration']
+                item['duration']=max(.01,min(limit,original['duration']+delta))
+            item['fade_in']=min(original['fade_in'],item['duration'])
+            item['fade_out']=min(original['fade_out'],max(0.,item['duration']-item['fade_in']))
+        self._draw_timeline()
+
+    def _timeline_release(self,event):
+        edit=getattr(self,'_timeline_edit',None)
+        self._timeline_edit=None
+        if edit and edit[-1]:self._refresh_all()
 
     def _right_click_timeline(self,event):
         self._timeline_click(event)
+        self._timeline_edit=None
         menu=tk.Menu(self,tearoff=0)
         menu.add_command(label='Split at Playhead',command=self.split_at_playhead)
-        menu.add_command(label='Duplicate Clip',command=self.duplicate_clip)
-        menu.add_command(label='Remove Clip',command=self.remove_clip)
+        if 133<=event.y<=173:
+            menu.add_command(label='Remove Music Clip',command=self.remove_music)
+        else:
+            menu.add_command(label='Duplicate Clip',command=self.duplicate_clip)
+            menu.add_command(label='Remove Clip',command=self.remove_clip)
         menu.tk_popup(event.x_root,event.y_root)
 
     def _change_preview_fps(self,event=None):
@@ -1023,7 +1141,9 @@ class Studio(tk.Tk):
                          filetypes=[('Cazy Studio Project','*.cazy.json'),('JSON Files','*.json')])
         if not path:return
         try:
-            Path(path).write_text(self.project.to_json(),encoding='utf-8')
+            data=json.loads(self.project.to_json())
+            data['cazy_music_segments']=self._music_segments()
+            Path(path).write_text(json.dumps(data,indent=2),encoding='utf-8')
             self.project_file=path
             self.status_var.set('Project saved: '+Path(path).name)
         except OSError as exc:messagebox.showerror('Save project',str(exc))
@@ -1041,7 +1161,14 @@ class Studio(tk.Tk):
 
     def _load_project(self,path):
         try:
-            project=engine.Project.from_json(Path(path).read_text(encoding='utf-8'))
+            data=json.loads(Path(path).read_text(encoding='utf-8'))
+            segments=data.pop('cazy_music_segments',None)
+            project=engine.Project.from_json(json.dumps(data))
+            if segments is not None:
+                for item in segments:
+                    if not os.path.isabs(item['path']):item['path']=str((Path(path).resolve().parent/item['path']).resolve())
+                project._cazy_music_segments=segments
+            self._music_selected=-1
             # Relative asset paths make the bundled demo portable after extraction.
             base=Path(path).resolve().parent
             for clip in project.clips:
@@ -1256,6 +1383,8 @@ def _editor_fast_render(project,output,report,cancel,master=False):
     """GPU-accelerated editor timeline; captions stay with the established renderer."""
     if any(str(getattr(c,'caption','')).strip() for c in project.clips):
         report('Captions detected — using original editor renderer',0,100)
+        if getattr(project,'_cazy_music_segments',None) is not None:
+            return _render_editor_segmented_standard(project,str(output),report,cancel)
         return engine.render(project,str(output),report,cancel)
     w,h,fps=int(project.width),int(project.height),int(project.fps)
     if min(w,h,fps)<=0 or w%2 or h%2:raise ValueError('Invalid editor output dimensions or FPS')
@@ -1323,6 +1452,21 @@ def _editor_fast_render(project,output,report,cancel,master=False):
     return str(output)
 
 
+def _render_editor_segmented_standard(project,output,report,cancel):
+    with tempfile.TemporaryDirectory(prefix='cazy_editor_music_') as temp:
+        folder=Path(temp)
+        video=folder/'video.mp4'
+        bare=copy.deepcopy(project);bare.music_path=''
+        engine.render(bare,str(video),lambda msg,cur,total:report(msg,85*cur/max(1,total),100),cancel)
+        ff=engine.get_ffmpeg()
+        audio=_build_preview_audio(project,folder,cancel,ffmpeg=ff)
+        report('Mixing edited music clips',90,100)
+        quality_engine._run([str(ff),'-hide_banner','-loglevel','error','-nostdin','-y','-i',str(video),'-i',str(audio),
+            '-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','aac','-b:a','320k','-movflags','+faststart','-t',str(project.duration),str(output)],None,cancel)
+        report('Complete',100,100)
+        return str(output)
+
+
 def _editor_ai_base_fps(project,probe):
     """Retain genuine source frames; interpolate only when target exceeds them."""
     target=int(project.fps)
@@ -1336,6 +1480,8 @@ def _editor_ai_base_fps(project,probe):
 def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
     if mode not in _EDITOR_RENDER_MODES:raise ValueError('Unknown editor processing pipeline')
     if mode=='Standard editor':
+        if getattr(project,'_cazy_music_segments',None) is not None:
+            return _render_editor_segmented_standard(project,output,report,cancel)
         return engine.render(project,output,report,cancel)
     if mode=='NVIDIA Fast':
         return _editor_fast_render(project,output,report,cancel)
@@ -1457,6 +1603,9 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
                     remaining-=len(data)//_PREVIEW_AUDIO_FRAME_BYTES
             if remaining:_preview_zero_frames(out,remaining,cancel)
             raw.unlink(missing_ok=True)
+    segments=getattr(project,'_cazy_music_segments',None)
+    if segments is not None:
+        return _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate)
     offset=max(0.0,float(project.music_offset))
     volume=max(0.0,float(project.music_volume))
     if not project.music_path or not volume or offset>=cursor:
@@ -1473,6 +1622,29 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
         '-ac','2','-ar',str(rate),'-c:a','pcm_s16le',str(mixed)],cancel)
     base.unlink(missing_ok=True)
     return str(mixed)
+
+
+def _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate):
+    active=[m for m in segments if m['volume']>0 and m['position']<cursor and m['duration']>0]
+    if not active:return str(base)
+    # Mix sequentially to avoid command-line limits with many music cuts.
+    current=base
+    for i,m in enumerate(active):
+        target=folder/f'music_mix_{i}.wav'
+        length=min(m['duration'],cursor-m['position'])
+        filters=[f'atrim=duration={length:.9f}','asetpts=PTS-STARTPTS',
+                 f'aresample={rate}','aformat=channel_layouts=stereo',f"volume={m['volume']:.9g}"]
+        fi=min(m['fade_in'],length);fo=min(m['fade_out'],m['duration'])
+        if fi>0:filters.append(f'afade=t=in:d={fi:.9f}')
+        if fo>0 and length>m['duration']-fo:filters.append(f"afade=t=out:st={m['duration']-fo:.9f}:d={fo:.9f}")
+        filters.append(f"adelay={round(m['position']*1000)}:all=1")
+        graph='[1:a:0]'+','.join(filters)+'[m];[0:a:0][m]amix=inputs=2:duration=first:normalize=0[out]'
+        _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y','-i',str(current),
+            '-ss',f"{m['start']:.9f}",'-i',str(m['path']),'-filter_complex',graph,
+            '-map','[out]','-t',f'{cursor:.9f}','-ac','2','-ar',str(rate),'-c:a','pcm_s16le',str(target)],cancel)
+        if current!=base:current.unlink(missing_ok=True)
+        current=target
+    return str(current)
 
 
 class _PreviewWavePlayer:

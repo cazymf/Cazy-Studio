@@ -12,7 +12,7 @@ import array
 from pathlib import Path
 APP=Path(__file__).resolve().parents[1]/'source'/'app.py'
 TREE=ast.parse(APP.read_text(encoding='utf-8'))
-names={'_preview_atempo','_preview_ffmpeg','_preview_zero_frames','_build_preview_audio'}
+names={'_preview_atempo','_preview_ffmpeg','_preview_zero_frames','_build_preview_audio','_mix_editor_music_segments'}
 nodes=[n for n in TREE.body if isinstance(n,ast.FunctionDef) and n.name in names]
 nodes += [n for n in TREE.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id.startswith('_PREVIEW_AUDIO_') for t in n.targets)]
 ns={'wave':wave,'Path':Path,'tempfile':tempfile,'subprocess':subprocess}
@@ -45,6 +45,23 @@ class AudioPreviewTests(unittest.TestCase):
             with wave.open(out,'rb') as w:
                 self.assertAlmostEqual(w.getnframes()/44100,.5,places=2)
                 self.assertGreater(max(abs(v) for v in array.array('h',w.readframes(w.getnframes()))),100)
+    @unittest.skipUnless(FF,'ffmpeg needed')
+    def test_segmented_music(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            song=root/'music.wav'
+            subprocess.run([FF,'-loglevel','error','-y','-f','lavfi','-i','sine=frequency=440:duration=3','-c:a','pcm_s16le',str(song)],check=True)
+            clip=types.SimpleNamespace(kind='image',duration=2.,volume=0.)
+            item={'path':str(song),'position':.5,'start':.4,'duration':.5,'volume':.5,'fade_in':.05,'fade_out':.05}
+            project=types.SimpleNamespace(clips=[clip],_cazy_music_segments=[item,dict(item,position=1.5,volume=0.)])
+            out=ns['_build_preview_audio'](project,root,threading.Event(),FF,lambda _:None)
+            with wave.open(out,'rb') as w:
+                self.assertEqual(w.getnframes(),88200)
+                samples=array.array('h',w.readframes(w.getnframes()))
+            self.assertEqual(max(abs(v) for v in samples[:40000]),0)
+            self.assertGreater(max(abs(v) for v in samples[50000:80000]),100)
+            self.assertEqual(max(abs(v) for v in samples[100000:]),0)
+
     def test_cancel(self):
         cancel=threading.Event();cancel.set()
         with tempfile.TemporaryDirectory() as temp:

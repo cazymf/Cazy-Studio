@@ -1,5 +1,6 @@
 """Shared editor/AutoDirector music regression tests (no media/network needed)."""
 import ast
+import math
 import os
 import random
 import tempfile
@@ -16,7 +17,7 @@ hunter=next(x for x in TREE.body if isinstance(x,ast.ClassDef) and x.name=='Musi
 methods={'_shared_music_folder','pick_random_music','open_editor_music_hunter','_set_editor_music'}
 nodes=[x for x in TREE.body if isinstance(x,ast.FunctionDef) and x.name in NAMES]
 nodes += [x for x in studio.body if isinstance(x,ast.FunctionDef) and x.name in methods]
-ns={'Path':Path,'os':os,'random':random,'_AUTODIRECTOR_MUSIC_EXTS':{'.mp3','.wav','.m4a','.flac','.ogg','.aac'},
+ns={'math':math,'engine':types.SimpleNamespace(probe=lambda p:types.SimpleNamespace(duration=30.)), 'Path':Path,'os':os,'random':random,'_AUTODIRECTOR_MUSIC_EXTS':{'.mp3','.wav','.m4a','.flac','.ogg','.aac'},
     'messagebox':types.SimpleNamespace(showinfo=Mock()),
     'quality_engine':types.SimpleNamespace(music_hunter_library_path=lambda:Path('default-music'))}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(APP),'exec'),ns)
@@ -65,12 +66,13 @@ class SharedMusicTests(unittest.TestCase):
             self.assertEqual(view.state['recent_music'],'previous')
 
     def test_music_is_added_to_actual_project_with_undo(self):
-        editor=types.SimpleNamespace(project=types.SimpleNamespace(music_path='old',music_offset=9),
+        editor=types.SimpleNamespace(project=types.SimpleNamespace(music_path='old',music_offset=9,music_volume=.5),
             media_paths=[],media_list=Mock(),_snapshot=Mock(),_refresh_all=Mock(),status_var=Mock())
         ns['_set_editor_music'](editor,'new.mp3',reset_offset=True)
         editor._snapshot.assert_called_once()
         self.assertEqual(editor.project.music_path,'new.mp3')
         self.assertEqual(editor.project.music_offset,0)
+        self.assertEqual(editor.project._cazy_music_segments[0]['duration'],30.)
         self.assertEqual(editor.media_paths,['new.mp3'])
         editor._refresh_all.assert_called_once()
 
