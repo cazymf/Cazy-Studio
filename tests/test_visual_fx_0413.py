@@ -9,7 +9,7 @@ from pathlib import Path
 source=Path(__file__).resolve().parents[1]/'source'/'quality_engine.py'
 tree=ast.parse(source.read_text(encoding='utf-8'))
 nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in
-    ('visual_fx_validate','visual_fx_graph','visual_fx_preview','visual_fx_profile')) or
+    ('visual_fx_validate','visual_fx_graph','visual_fx_preview','visual_fx_profile','visual_fx_preview_rgb')) or
     (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('VISUAL_FX_NAMES','VISUAL_FX_PROFILES') for t in n.targets))]
 ns=dict(math=math,Path=Path,shutil=shutil,subprocess=subprocess,tempfile=tempfile)
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),ns)
@@ -70,6 +70,27 @@ class VisualFX(unittest.TestCase):
                     input=bytes([128])*64*64*3,capture_output=True,timeout=20,cwd=d)
                 self.assertEqual(p.returncode,0,p.stderr.decode(errors='replace'))
                 self.assertGreater(sum(p.stdout)/len(p.stdout),100,name)
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_program_monitor_rgb(self):
+        with tempfile.TemporaryDirectory() as d:
+            pixels=bytes([190,125,60])*64*64
+            preview=ns['visual_fx_preview_rgb']
+            self.assertEqual(preview(FF,pixels,64,64,[],d),pixels)
+            for name in ('Balanced / Recommended','Maximum / Ultra Detail','Combat / Elemental Glow'):
+                stack=ns['visual_fx_profile'](name)
+                result=preview(FF,pixels,64,64,stack,d)
+                self.assertEqual(len(result),len(pixels))
+                self.assertNotEqual(result,pixels)
+                self.assertGreater(sum(result)/len(result),95,name)
+    def test_monitor_wiring(self):
+        app=ast.parse((source.parent/'app.py').read_text(encoding='utf-8'))
+        studio=next(n for n in app.body if isinstance(n,ast.ClassDef) and n.name=='Studio')
+        methods={n.name:ast.unparse(n) for n in studio.body if isinstance(n,ast.FunctionDef)}
+        self.assertIn('self._fx_preview_worker.submit',methods['_poll_preview'])
+        self.assertIn('self._display_monitor_frame',methods['_poll_preview'])
+        self.assertIn('self._invalidate_monitor_fx()',methods['seek'])
+        self.assertIn('self._invalidate_monitor_fx()',methods['_refresh_all'])
+        self.assertIn('self._fx_preview_worker.close()',methods['on_close'])
     def test_validation(self):
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'invalid'}])
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'Vibrance','amount':float('nan')}])

@@ -78,6 +78,11 @@ class Studio(tk.Tk):
         self._audio_pending = False
         self._audio_enabled = tk.BooleanVar(value=True)
         self.preview_generation = 0
+        self._fx_preview_enabled=tk.BooleanVar(value=True)
+        self._fx_preview_epoch=0
+        self._fx_preview_serial=-1
+        self._fx_preview_key=None
+        self._fx_preview_worker=_MonitorFXWorker()
         self.preview_caption = ''
         self._pending_resize = None
         self.quality_lab_window = None
@@ -249,6 +254,8 @@ class Studio(tk.Tk):
         self.play_btn.pack(side='left',padx=8)
         self._button(controls,'Frame  ▶',lambda:self.seek(self.playhead + 1/self.project.fps),small=True).pack(side='left')
         self._button(controls,'Audio On/Off',self.toggle_preview_audio,small=True).pack(side='left',padx=(8,0))
+        self.fx_monitor_button=self._button(controls,'FX: ON',self._toggle_monitor_fx,small=True)
+        self.fx_monitor_button.pack(side='left',padx=(5,0))
         self.clock_label=self._label(controls,'00:00.00 / 00:00.00',10,ACCENT2,True)
         self.clock_label.pack(side='right')
 
@@ -622,6 +629,7 @@ class Studio(tk.Tk):
         self.status_var.set('Redid edit.')
 
     def _refresh_all(self):
+        self._invalidate_monitor_fx()
         self._invalidate_preview_audio()
         self.selected=min(self.selected,len(self.project.clips)-1)
         self.playhead=min(self.playhead,self.project.duration)
@@ -1362,10 +1370,29 @@ class Studio(tk.Tk):
         self._pending_resize=None
         self.show_frame()
 
+    def _invalidate_monitor_fx(self):
+        self._fx_preview_epoch+=1
+        self._fx_preview_serial=-1
+        self._fx_preview_worker.clear()
+
+    def _toggle_monitor_fx(self):
+        self._fx_preview_enabled.set(not self._fx_preview_enabled.get())
+        self.fx_monitor_button.configure(text='FX: ON' if self._fx_preview_enabled.get() else 'FX: OFF')
+        self._invalidate_monitor_fx();self.show_frame()
+
+    def _monitor_fx_stack(self):
+        if not self._fx_preview_enabled.get():return []
+        return [item for item in getattr(self.project,'_cazy_visual_fx',[])
+                if item.get('enabled',True) and float(item.get('amount',50))>0]
+
     def show_frame(self):
         if not hasattr(self,'preview_label'):
             return
         idx,clip,local=self.project.clip_at(self.playhead)
+        stack=self._monitor_fx_stack()
+        key=(id(self.project),idx,json.dumps(stack,sort_keys=True))
+        if key!=self._fx_preview_key:
+            self._fx_preview_key=key;self._invalidate_monitor_fx()
         if clip is None:
             self.preview_generation=self.preview_decoder.invalidate()
             self.preview_label.configure(image='',text='Import your first clip  ↗\n\nThen add it to the timeline.')
@@ -1379,14 +1406,30 @@ class Studio(tk.Tk):
             max(100,self.preview_area.winfo_height()-4),
             self.preview_quality_var.get())
 
+    def _display_monitor_frame(self,frame,caption):
+        width=max(160,self.preview_area.winfo_width()-4)
+        height=max(100,self.preview_area.winfo_height()-4)
+        frame.thumbnail((width,height),Image.Resampling.BILINEAR)
+        if caption:
+            draw=ImageDraw.Draw(frame)
+            fontsize=max(13,frame.width//32)
+            try:
+                fontpath=('C:/Windows/Fonts/arialbd.ttf' if os.name=='nt' else '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
+                font=ImageFont.truetype(fontpath,fontsize)
+            except OSError:font=ImageFont.load_default()
+            bbox=draw.textbbox((0,0),caption,font=font)
+            x=(frame.width-(bbox[2]-bbox[0]))/2
+            draw.text((x,frame.height*.8),caption,font=font,fill='white',stroke_width=2,stroke_fill='black')
+        self.cached_pic=ImageTk.PhotoImage(frame)
+        self.preview_label.configure(image=self.cached_pic,text='')
+        self.preview_count+=1
+
     def _poll_preview(self):
         try:
             newest=None
             try:
-                while True:
-                    newest=self.preview_decoder.results.get_nowait()
-            except queue.Empty:
-                pass
+                while True:newest=self.preview_decoder.results.get_nowait()
+            except queue.Empty:pass
             if newest is not None:
                 sequence,frame,error=newest
                 if sequence==self.preview_generation:
@@ -1394,26 +1437,26 @@ class Studio(tk.Tk):
                         self.preview_label.configure(image='',text='Cannot preview this frame\n'+error[:130])
                         self.cached_pic=None
                     elif frame is not None:
-                        width=max(160,self.preview_area.winfo_width()-4)
-                        height=max(100,self.preview_area.winfo_height()-4)
-                        frame.thumbnail((width,height),Image.Resampling.BILINEAR)
-                        if self.preview_caption:
-                            draw=ImageDraw.Draw(frame)
-                            fontsize=max(13,frame.width//32)
-                            try:
-                                fontpath=('C:/Windows/Fonts/arialbd.ttf' if os.name=='nt' else '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
-                                font=ImageFont.truetype(fontpath,fontsize)
-                            except OSError:
-                                font=ImageFont.load_default()
-                            bbox=draw.textbbox((0,0),self.preview_caption,font=font)
-                            x=(frame.width-(bbox[2]-bbox[0]))/2
-                            draw.text((x,frame.height*.8),self.preview_caption,font=font,
-                                      fill='white',stroke_width=2,stroke_fill='black')
-                        self.cached_pic=ImageTk.PhotoImage(frame)
-                        self.preview_label.configure(image=self.cached_pic,text='')
-                        self.preview_count+=1
-        except tk.TclError:
-            return
+                        stack=self._monitor_fx_stack()
+                        if stack:
+                            if not self.playing:self.fx_monitor_button.configure(text='FX: …')
+                            self._fx_preview_worker.submit((self._fx_preview_epoch,sequence,frame,self.preview_caption,copy.deepcopy(stack)))
+                        else:
+                            self._display_monitor_frame(frame,self.preview_caption)
+            result=self._fx_preview_worker.take()
+            if result is not None:
+                epoch,sequence,frame,caption,error=result
+                # During playback show the newest completed frame, even when decode is ahead.
+                # Paused scrubbing requires an exact match to the latest requested frame.
+                if (epoch==self._fx_preview_epoch and sequence>self._fx_preview_serial
+                        and (self.playing or sequence==self.preview_generation) and self._monitor_fx_stack()):
+                    self._fx_preview_serial=sequence
+                    self._display_monitor_frame(frame,caption)
+                    if error:
+                        self.fx_monitor_button.configure(text='FX: ERROR')
+                        self.status_var.set('Monitor FX preview failed: '+error[:180])
+                    else:self.fx_monitor_button.configure(text='FX: ON')
+        except tk.TclError:return
         self.after(25,self._poll_preview)
 
     def _update_clock(self):
@@ -1506,6 +1549,7 @@ class Studio(tk.Tk):
         self.after(75,self._poll_preview_audio)
 
     def seek(self,t):
+        self._invalidate_monitor_fx()
         was_playing=self.playing
         self.playhead=max(0,min(t,self.project.duration))
         if was_playing:
@@ -1521,6 +1565,7 @@ class Studio(tk.Tk):
         if not self.project.clips or self.exporting:return
         if self.playing or self._audio_pending:
             self._stop_preview_audio()
+            self._invalidate_monitor_fx();self.show_frame()
             return
         if self.playhead>=self.project.duration:self.playhead=0
         if not self._audio_enabled.get() or os.name!='nt':
@@ -1543,6 +1588,7 @@ class Studio(tk.Tk):
                 if self.playhead>=self.project.duration-.025:
                     self.playhead=self.project.duration
                     self._stop_preview_audio()
+                    self._invalidate_monitor_fx();self.show_frame()
                 if now-self.frame_last >= 1.0/max(1,self.preview_target):
                     self.frame_last=now
                     self.show_frame();self._update_timeline_playhead();self._update_clock()
@@ -1772,7 +1818,57 @@ class Studio(tk.Tk):
         self.autodirector_view.save()
         self._invalidate_preview_audio()
         self.preview_decoder.close()
+        self._fx_preview_worker.close()
         self.destroy()
+
+class _MonitorFXWorker:
+    """Latest-only background FX processing; no FFmpeg work on the Tk thread."""
+    def __init__(self):
+        self.jobs=queue.Queue(maxsize=1);self.results=queue.Queue(maxsize=1)
+        self.stopped=threading.Event()
+        self.thread=threading.Thread(target=self._loop,daemon=True);self.thread.start()
+
+    @staticmethod
+    def _put_latest(q,value):
+        try:q.put_nowait(value)
+        except queue.Full:
+            try:q.get_nowait()
+            except queue.Empty:pass
+            try:q.put_nowait(value)
+            except queue.Full:pass
+
+    def submit(self,job):
+        if not self.stopped.is_set():self._put_latest(self.jobs,job)
+
+    def take(self):
+        try:return self.results.get_nowait()
+        except queue.Empty:return None
+
+    def clear(self):
+        for q in (self.jobs,self.results):
+            try:
+                while True:q.get_nowait()
+            except queue.Empty:pass
+
+    def close(self):
+        self.stopped.set();self.clear()
+
+    def _loop(self):
+        with tempfile.TemporaryDirectory(prefix='cazy_monitor_fx_') as folder:
+            while not self.stopped.is_set():
+                try:epoch,serial,frame,caption,stack=self.jobs.get(timeout=.2)
+                except queue.Empty:continue
+                try:
+                    rgb=frame.convert('RGB')
+                    rgb.thumbnail((960,540),Image.Resampling.BILINEAR)
+                    w=max(2,rgb.width//2*2);h=max(2,rgb.height//2*2)
+                    if rgb.size!=(w,h):rgb=rgb.resize((w,h),Image.Resampling.BILINEAR)
+                    pixels=quality_engine.visual_fx_preview_rgb(engine.get_ffmpeg(),rgb.tobytes(),w,h,stack,folder)
+                    result=(epoch,serial,Image.frombytes('RGB',(w,h),pixels),caption,None)
+                except Exception as exc:
+                    result=(epoch,serial,frame,caption,str(exc))
+                if not self.stopped.is_set():self._put_latest(self.results,result)
+
 
 # ---- Normal Editor: accelerated timeline export / optional genuine AI enhancement ----
 _EDITOR_RENDER_MODES=('NVIDIA Fast','AI Anime (Real-ESRGAN)','AI General (Real-ESRGAN)',

@@ -3649,3 +3649,20 @@ def visual_fx_profile(name):
     _,effects=VISUAL_FX_PROFILES[name]
     return visual_fx_validate([dict(name=effect,amount=amount,enabled=True,**params)
                                for effect,amount,params in effects])
+
+
+def visual_fx_preview_rgb(ff,pixels,width,height,stack,folder,timeout=8):
+    """Apply the export graph to an already decoded monitor frame, without seeking again."""
+    width=int(width);height=int(height)
+    if width<2 or height<2 or width%2 or height%2 or len(pixels)!=width*height*3:
+        raise ValueError('Invalid monitor RGB frame')
+    graph=visual_fx_graph(stack,folder)
+    if not graph:return pixels
+    cmd=[str(ff),'-hide_banner','-loglevel','error','-nostdin','-filter_threads','1',
+         '-f','rawvideo','-pixel_format','rgb24','-video_size',f'{width}x{height}','-i','-',
+         '-vf',graph+',format=rgb24','-frames:v','1','-f','rawvideo','-']
+    p=subprocess.run(cmd,input=pixels,capture_output=True,cwd=folder,timeout=timeout,
+                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if p.returncode or len(p.stdout)!=len(pixels):
+        raise RuntimeError(p.stderr.decode('utf-8','replace')[-600:] or 'FX preview returned incomplete pixels')
+    return p.stdout
