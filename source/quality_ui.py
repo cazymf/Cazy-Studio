@@ -132,8 +132,10 @@ class QualityLab(tk.Toplevel):
         self.option(controls,'Video encoder','encoder',['Auto / NVIDIA NVENC','CPU x264','HEVC / NVIDIA NVENC','AV1 / NVIDIA NVENC'],5,1)
         self.option(controls,'Encoding quality','quality',quality.QUALITY_LEVELS,6,0)
         self.option(controls,'AI speed / real frames','ai_speed',['Fast (30 FPS)','Balanced (60 FPS)','Every output frame'],7,0)
-        self.option(controls,'Temporal effect','motion_blur_mode',['Temporal mix','Adaptive temporal smoothing','Cazy Fluid Motion','Cazy Fluid Motion / Optical Flow'],7,1)
+        self.option(controls,'Temporal effect','motion_blur_mode',['Temporal mix','Adaptive temporal smoothing','Cazy Fluid Motion','Cazy Fluid Motion / Optical Flow','Cazy Fluid Motion / RIFE GPU'],7,1)
         self.option(controls,'Fluid Motion shutter angle','fluid_shutter',['90','180','270','360'],9,0)
+        self.option(controls,'GPU Motion quality','fluid_gpu_quality',['Fast','Balanced','Maximum'],9,1)
+        self.option(controls,'Scene-cut blend protection','fluid_scene_guard',['On','Off'],10,0)
         disk=tk.Frame(controls,bg=CARD);disk.grid(row=8,column=0,columnspan=2,sticky='ew',padx=8,pady=(10,1))
         self.label(disk,'AI scratch workspace (cropped frames; automatically cleaned)',MUTED,9).pack(anchor='w')
         line2=tk.Frame(disk,bg=CARD);line2.pack(fill='x')
@@ -169,6 +171,7 @@ class QualityLab(tk.Toplevel):
         self.button(side,'EXPORT ENHANCED MP4',lambda:self.export(sample=False),True).pack(fill='x',pady=(6,5))
         self.button(side,'Open Last Export',self.open_last).pack(fill='x',pady=4)
         self.button(side,'AI Addons Setup / Repair',self.addons_info).pack(fill='x',pady=4)
+        self.button(side,'AI ENGINE STATUS',self.engine_status).pack(fill='x',pady=4)
         self.label(side,'MY RENDER PRESETS',ACCENT2,10,True).pack(anchor='w',pady=(10,4))
         self.saved_var=tk.StringVar(value='')
         self.saved_cb=ttk.Combobox(side,textvariable=self.saved_var,values=[],state='readonly',style='Field.TCombobox')
@@ -196,6 +199,21 @@ class QualityLab(tk.Toplevel):
                  font=('Segoe UI',10,'bold')).pack(fill='x',pady=(2,2))
         self.progress_bar=ttk.Progressbar(foot,orient='horizontal',mode='determinate',maximum=100)
         self.progress_bar.pack(fill='x',pady=(2,3))
+
+    def engine_status(self):
+        try:
+            addons=quality.local_addons(Path(__file__).resolve().parent)
+            lines=[f"{name}: {'Installed (files detected)' if path else 'Not installed'}"
+                   for name,path in addons.items()]
+            for model in ('RealBasicVSR','EGVSR'):
+                result=quality.creative_vsr_preflight(model,self.vars['restoration_repo'].get(),
+                    self.vars['restoration_weights'].get(),self.vars['restoration_python'].get())
+                lines.append(model+': '+result['message'])
+            lines.extend(['','GPU Fluid Motion requires RIFE. Use AI Addons Setup / Repair if it is missing.',
+                          'RealBasicVSR and EGVSR require separate compatible Python environments.',
+                          'Files detected does not establish GPU inference compatibility.'])
+            messagebox.showinfo('AI engine status','\n'.join(lines),parent=self)
+        except Exception as exc:messagebox.showerror('AI engine status',str(exc),parent=self)
 
     def configure_restoration(self):
         win=tk.Toplevel(self)
@@ -495,6 +513,10 @@ class QualityLab(tk.Toplevel):
             else:desc='Video quality profiles\nBuilt-in FFmpeg or optional AI models'
             if opts.motion_blur_mode.startswith('Cazy Fluid Motion'):
                 desc += f'\nVirtual shutter: {opts.fluid_shutter}° | blends before FPS reduction. Strength slider ignored.'
+                desc += f'\nScene blend protection: {opts.fluid_scene_guard}'
+                if opts.motion_blur_mode.endswith('RIFE GPU'):
+                    a,b=quality.fluid_gpu_sampling(self.info.fps,fps,opts.fluid_gpu_quality) if self.info else (0,0)
+                    desc += f'\nRIFE Vulkan: {a:g} → {b:g} → {fps if self.info else 0:g} FPS ({opts.fluid_gpu_quality})'
             self.recipe.configure(text=desc)
             addons=quality.local_addons(Path(__file__).resolve().parent)
             self.addons_label.configure(text='RIFE: '+('Installed' if addons['RIFE'] else 'Not installed')+'  •  Real-ESRGAN: '+('Installed' if addons['Real-ESRGAN'] else 'Not installed'))

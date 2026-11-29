@@ -47,6 +47,8 @@ class QualitySettings:
     motion_blur: int = 0  # 0..3
     motion_blur_mode: str = 'Temporal mix'
     fluid_shutter: int = 180
+    fluid_gpu_quality: str = 'Balanced'
+    fluid_scene_guard: str = 'On'
     restoration_model: str = 'Off'
     restoration_repo: str = ''
     restoration_weights: str = ''
@@ -74,8 +76,12 @@ class QualitySettings:
         if not 0 <= self.sharpen <= 100: raise ValueError('Sharpen out of range')
         if self.restoration_model not in ('Off', 'RealBasicVSR', 'EGVSR'):
             raise ValueError('Unknown restoration model')
-        if self.motion_blur_mode not in ('Temporal mix', 'Adaptive temporal smoothing', 'Cazy Fluid Motion', 'Cazy Fluid Motion / Optical Flow'):
+        if self.motion_blur_mode not in ('Temporal mix', 'Adaptive temporal smoothing', 'Cazy Fluid Motion', 'Cazy Fluid Motion / Optical Flow', 'Cazy Fluid Motion / RIFE GPU'):
             raise ValueError('Unknown motion blur mode')
+        if self.fluid_gpu_quality not in ('Fast','Balanced','Maximum'):
+            raise ValueError('Unknown Fluid Motion quality')
+        if self.fluid_scene_guard not in ('On','Off'):
+            raise ValueError('Unknown scene guard setting')
         if self.fluid_shutter not in (90,180,270,360):
             raise ValueError('Invalid virtual shutter angle')
         if not 0 <= self.motion_blur <= 3: raise ValueError('Motion blur out of range')
@@ -209,6 +215,55 @@ def _encode_options(opts: QualitySettings, software: bool=False) -> list[str]:
             str({'Maximum':16,'High':18,'Balanced':22}[opts.quality]), '-b:v','0']
 
 
+def fluid_gpu_sampling(source_fps,target_fps,quality):
+    """Return extraction and RIFE frame rates; never label duplicates as AI."""
+    source=float(source_fps);target=float(target_fps)
+    if not math.isfinite(source) or not math.isfinite(target) or source<=0 or target<=0:
+        raise ValueError('Invalid source or output FPS')
+    if quality not in ('Fast','Balanced','Maximum'):
+        raise ValueError('Unknown GPU quality')
+    cap={'Fast':60.,'Balanced':120.,'Maximum':240.}[quality]
+    extraction=min(source,max(cap,target/2))
+    if extraction*2<target-.1:
+        raise ValueError('GPU Fluid Motion requires a lower output FPS or a higher-FPS source.')
+    return extraction,extraction*2
+
+
+def fluid_scene_blend_guard(filters,cuts,sample_fps):
+    """Disable temporal mixing around detected hard cuts (including history)."""
+    if not cuts:return filters
+    result=[]
+    for item in filters:
+        if not item.startswith('tmix='):
+            result.append(item);continue
+        count=int(re.search(r'frames=(\d+)',item).group(1))
+        margin=(count+1)/float(sample_fps)
+        ranges=[]
+        for at in sorted(float(x) for x in cuts if math.isfinite(float(x)) and float(x)>=0):
+            lo=max(0.,at-1./sample_fps);hi=at+margin
+            if ranges and lo<=ranges[-1][1]:ranges[-1][1]=max(hi,ranges[-1][1])
+            else:ranges.append([lo,hi])
+        if len(ranges)>250:
+            # Avoid Windows command length limits; preserve clean unblended cuts.
+            continue
+        if ranges:
+            expression='+'.join(f'between(t,{lo:.6f},{hi:.6f})' for lo,hi in ranges)
+            item+=f":enable='not({expression})'"
+        result.append(item)
+    return result
+
+
+def fluid_detect_cuts(ff,path,start,duration,folder,cancel):
+    """Use FFmpeg scene scores on reduced-size source frames; times are clip-relative."""
+    target=Path(folder)/'fluid_cuts.txt'
+    _creative_run([str(ff),'-hide_banner','-loglevel','error','-nostdin','-ss',str(start),'-i',
+                   str(Path(path).resolve()),'-t',str(duration),'-an',
+                   '-vf',"scale=320:-2,select='gt(scene,0.35)',metadata=print:file=fluid_cuts.txt",
+                   '-f','null','-'],cancel=cancel,timeout=3600,cwd=folder)
+    if not target.is_file():return []
+    return [float(x) for x in re.findall(r'pts_time:([0-9.]+)',target.read_text(encoding='utf-8'))]
+
+
 def fluid_motion_filters(source_fps, target_fps, shutter, vectors=False):
     """Approximate a virtual exposure using native samples before decimation.
     Optional motion-compensated interpolation increases temporal sampling density.
@@ -240,7 +295,7 @@ def fluid_motion_filters(source_fps, target_fps, shutter, vectors=False):
 
 
 def _filter_chain(info: engine.MediaInfo, opts: QualitySettings, *,
-                  only_image=False, after_ai=False) -> list[str]:
+                  only_image=False, after_ai=False, scene_cuts=None) -> list[str]:
     w,h,fps = output_specs(info, opts)
     fs=[]
     if opts.denoise:
@@ -251,7 +306,10 @@ def _filter_chain(info: engine.MediaInfo, opts: QualitySettings, *,
     if not only_image:
         fluid=opts.motion_blur_mode.startswith('Cazy Fluid Motion')
         if fluid:
-            fs.extend(fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow')))
+            vectors=opts.motion_blur_mode.endswith('Optical Flow')
+            filters=fluid_motion_filters(info.fps,fps,opts.fluid_shutter,vectors)
+            sample_rate=max(240,int(math.ceil(info.fps*2))) if vectors else info.fps
+            fs.extend(fluid_scene_blend_guard(filters,scene_cuts,sample_rate))
         elif not after_ai and opts.frame_method=='Optical Flow' and info.fps > 0 and fps > info.fps + .4:
             fs.append(f'minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs')
         else:
@@ -513,7 +571,8 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     """
     addons=local_addons(root)
     up=opts.upscale!='Lanczos'
-    rife=opts.frame_method=='RIFE AI' and fps > info.fps + .5
+    gpu_fluid=opts.motion_blur_mode.endswith('RIFE GPU')
+    rife=(opts.frame_method=='RIFE AI' and fps > info.fps + .5) or gpu_fluid
     if up and not addons['Real-ESRGAN']:
         raise RuntimeError('Real-ESRGAN binary or models missing. Click AI Addons Setup to repair the installation.')
     if rife and not addons['RIFE']:
@@ -527,12 +586,21 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     requires_new_frames=opts.frame_method=='Optical Flow' and fps > source_fps + .4
     # If actual interpolation is requested, preserve source temporal samples.
     processing_fps=(ai_processing_fps(info,opts,fps) if up and not rife and not requires_new_frames else source_fps)
+    rife_fps=fps
+    if gpu_fluid:
+        processing_fps,rife_fps=fluid_gpu_sampling(source_fps,fps,opts.fluid_gpu_quality)
     if up:
         vf,ai_w,ai_h=ai_preprocess_filters(info,opts,w,h,processing_fps)
         if status:
             status(f'Fast AI: crop first → {ai_w}×{ai_h} input, 2× AI → {w}×{h} output. Processing {processing_fps:g} real FPS (final {fps} FPS).')
     else:
         vf=[f'fps={processing_fps:.8f}']
+        if gpu_fluid and opts.fluid_gpu_quality!='Maximum':
+            # Reduce the inference pixel budget before the model, keeping aspect ratio.
+            cap=720 if opts.fluid_gpu_quality=='Fast' else 1080
+            if min(info.width,info.height)>cap:
+                if info.width>=info.height:vf.append(f'scale=-2:{cap}:flags=lanczos')
+                else:vf.append(f'scale={cap}:-2:flags=lanczos')
     _run([ff,'-hide_banner','-loglevel','error','-y','-ss',f'{opts.start:.5f}',
           '-t',f'{dur:.5f}','-i',path,'-vf',','.join(vf),
           '-start_number','0',str(frames_dir/'%08d.png')],None,cancel,
@@ -543,11 +611,11 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     active=frames_dir
     produced_fps=processing_fps
     if rife:
-        if status:status(f'RIFE interpolating {count} frames to {fps} FPS…')
+        if status:status(f'RIFE interpolating {count} frames to {rife_fps:g} FPS…')
         newdir=Path(tmp)/'rife_output';newdir.mkdir()
         exe=Path(addons['RIFE'])
         command,target_count,model_description=_rife_interpolation_command(
-            exe,active,newdir,count,source_fps,fps)
+            exe,active,newdir,count,processing_fps,rife_fps)
         if status:
             status(f'RIFE model: {model_description}; generating {target_count} frames')
         _run(command,status,cancel,cwd=str(exe.parent),progress_dir=newdir,
@@ -556,7 +624,7 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
         newcount=sum(1 for _ in newdir.glob('*.png'))
         if newcount<target_count-2:raise RuntimeError('RIFE produced too few output frames')
         active=newdir
-        produced_fps=fps
+        produced_fps=rife_fps
         if status:status('RIFE complete; cleaning intermediate images…')
         shutil.rmtree(frames_dir)
     if up:
@@ -802,8 +870,12 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
     if opts.motion_blur_mode.startswith('Cazy Fluid Motion'):
         if opts.upscale!='Lanczos' or opts.frame_method!='Native / Duplicate':
             raise ValueError('Fluid Motion requires Lanczos and Native / Duplicate to preserve native samples; use its own Optical Flow mode if desired.')
-        fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow'))
-        if status:status('Cazy Fluid Motion: virtual exposure before FPS reduction')
+        if opts.motion_blur_mode.endswith('RIFE GPU'):
+            fluid_gpu_sampling(info.fps,fps,opts.fluid_gpu_quality)
+            if status:status('GPU Fluid Motion: RIFE Vulkan temporal sampling before exposure blending')
+        else:
+            fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow'))
+            if status:status('Cazy Fluid Motion: virtual exposure before FPS reduction')
     dur=_start_duration(info,opts,sample)
     output=os.path.abspath(output)
     Path(output).parent.mkdir(parents=True,exist_ok=True)
@@ -818,7 +890,7 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
         encoder_note="CPU x264 selected in the saved preset"
     root=root or str(Path(__file__).resolve().parent)
     upscale=opts.upscale!='Lanczos'
-    use_rife=(opts.frame_method=='RIFE AI' and fps>info.fps+.5)
+    use_rife=(opts.frame_method=='RIFE AI' and fps>info.fps+.5) or opts.motion_blur_mode.endswith('RIFE GPU')
     if opts.frame_method=='Optical Flow' and fps>info.fps+.5 and status:
         status(f'Actual setting: CPU Optical Flow interpolation '
                f'{info.fps:g} → {fps} FPS; choose RIFE AI in Quality Lab '
@@ -846,7 +918,15 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
             progress(pct,stage_labels.get(stage,stage)+speed_meter.describe(stage,done,total),done,total)
     if progress:report(next(iter(stages)),0)
     with tempfile.TemporaryDirectory(prefix='cazy_quality_', dir=opts.scratch_dir or None) as td:
+        scene_cuts=[]
+        if opts.motion_blur_mode.startswith('Cazy Fluid Motion') and opts.fluid_scene_guard=='On':
+            if status:status('Detecting hard scene changes for exposure protection…')
+            if progress:progress(0.,'Detecting scene changes',None,None)
+            scene_cuts=fluid_detect_cuts(ff,path,opts.start,dur,td,cancel)
+            if status:status(f'Exposure protection: {len(scene_cuts)} detected scene changes')
         ai_seq=_run_ai_sequence(path,info,opts,w,h,fps,dur,td,root,status,cancel,report)
+        if opts.motion_blur_mode.endswith('RIFE GPU') and not ai_seq:
+            raise RuntimeError('GPU Fluid Motion did not produce an interpolated sequence.')
         for software in ((False,True) if use_hardware else (True,)):
             if status:
                 detail=('NVIDIA NVENC' if not software else
@@ -871,10 +951,10 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
                     effective_opts.frame_method='Native / Duplicate'
                     if status and fps>sequence_fps+.4:
                         status('Output uses repeated AI frames to hit target FPS; skipping unnecessary optical flow.')
-                vf=_filter_chain(intermediate,effective_opts)
+                vf=_filter_chain(intermediate,effective_opts,scene_cuts=scene_cuts)
             else:
                 cmd+=['-ss',f'{opts.start:.5f}','-t',f'{dur:.5f}','-i',path]
-                vf=_filter_chain(info,opts)
+                vf=_filter_chain(info,opts,scene_cuts=scene_cuts)
             cmd+=['-vf',','.join(vf),'-map','0:v:0', '-map',('1:a:0?' if ai_seq else '0:a:0?'),
                   '-r',str(fps),'-fps_mode','cfr',
                   *_encode_options(opts,software)]
