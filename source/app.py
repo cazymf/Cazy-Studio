@@ -287,6 +287,8 @@ class Studio(tk.Tk):
         sb=tk.Scrollbar(timeline_shell,orient='horizontal',command=self.timeline.xview)
         sb.pack(fill='x',padx=(121,11),pady=(0,5))
         self.after(200,self._restore_workspace)
+        self._wave_cache={};self._wave_pending=set();self._wave_results=queue.Queue()
+        self._wave_poll=self.after(250,self._poll_waveforms)
         self.timeline.configure(xscrollcommand=sb.set)
         self.timeline.bind('<Button-1>',self._timeline_click)
         self.timeline.bind('<B1-Motion>',self._timeline_drag)
@@ -808,6 +810,42 @@ class Studio(tk.Tk):
         if getattr(self,'_audio_selected',-1)>=0:return self._detached_audio(),self._audio_selected
         return self._music_segments(),getattr(self,'_music_selected',-1)
 
+    def _poll_waveforms(self):
+        dirty=False
+        while True:
+            try:key,peaks=self._wave_results.get_nowait()
+            except queue.Empty:break
+            self._wave_pending.discard(key)
+            if len(self._wave_cache)>=128:self._wave_cache.pop(next(iter(self._wave_cache)))
+            self._wave_cache[key]=peaks;dirty=True
+        if dirty:self._draw_timeline()
+        self._wave_poll=self.after(250,self._poll_waveforms)
+
+    def _draw_audio_wave(self,path,start,duration,left,right,top,bottom):
+        if right-left<25 or bottom-top<12 or not 0<duration<=180:return
+        key=(str(path),round(float(start),3),round(float(duration),3))
+        peaks=self._wave_cache.get(key)
+        if peaks is None:
+            if key in self._wave_pending or len(self._wave_pending)>=2:return
+            self._wave_pending.add(key)
+            def work():
+                result=[]
+                try:
+                    ff=engine.get_ffmpeg()
+                    result=_editor_wave_peaks(ff,key[0],key[1],key[2])
+                except Exception:pass
+                self._wave_results.put((key,result))
+            threading.Thread(target=work,daemon=True).start()
+            return
+        if not peaks:return
+        center=(top+bottom)/2;half=(bottom-top)/2
+        n=min(len(peaks),max(1,int((right-left)/3)))
+        for i in range(n):
+            v=max(peaks[i*len(peaks)//n:(i+1)*len(peaks)//n],default=0.)
+            x=left+(i+.5)*(right-left)/n
+            amp=min(half,half*v*2.5)
+            self.timeline.create_line(x,center-amp,x,center+amp,fill='#9fc7dc')
+
     def _has_game_audio(self,clip):
         cache=getattr(self,'_game_audio_cache',None)
         if cache is None:cache=self._game_audio_cache={}
@@ -869,19 +907,22 @@ class Studio(tk.Tk):
             if clip.kind=='video' and self._has_game_audio(clip) and not getattr(clip,'_cazy_audio_detached',False):
                 c.create_rectangle(x+1,ga+3,x+cw-1,gb-3,fill='#31577b',outline=ACCENT if selected else '#6b99be')
                 if cw>45:c.create_text(x+6,ga+11,text='Linked audio',anchor='w',fill=TEXT,font=('Segoe UI',8))
+                self._draw_audio_wave(clip.path,clip.start,clip.end-clip.start,x+3,x+cw-3,ga+20,gb-5)
             x+=cw
         for i,item in enumerate(self._detached_audio()):
             mx=t0+item['position']*pps;ex=mx+item['duration']*pps
             active=i==getattr(self,'_audio_selected',-1)
             c.create_rectangle(mx,ga+3,ex,gb-3,fill='#426b9b',outline=ACCENT if active else '#8bb9ee',width=2 if active else 1)
             if ex-mx>45:c.create_text(mx+5,ga+11,text='Unlinked audio',anchor='w',fill=TEXT,font=('Segoe UI',8))
+            self._draw_audio_wave(item['path'],item['start'],item['duration']*item.get('speed',1.),mx+3,ex-3,ga+20,gb-5)
         for i,item in enumerate(self._music_segments()):
             mx=t0+item['position']*pps
             ex=mx+item['duration']*pps
             active=i==getattr(self,'_music_selected',-1)
             c.create_rectangle(mx,ma+3,ex,mb-3,fill='#247c70' if active else '#1b655d',outline='#6ce3c2',width=2 if active else 1)
             if ex-mx>45:
-                c.create_text(mx+5,(ma+mb)/2,text=('♫ '+Path(item['path']).name)[:max(3,int((ex-mx)/8))],fill='#d6fff2',anchor='w',font=('Segoe UI',9))
+                c.create_text(mx+5,ma+12,text=('♫ '+Path(item['path']).name)[:max(3,int((ex-mx)/8))],fill='#d6fff2',anchor='w',font=('Segoe UI',9))
+            self._draw_audio_wave(item['path'],item['start'],item['duration'],mx+3,ex-3,ma+22,mb-5)
         px=t0+self.playhead*pps
         c.create_line(px,24,px,height-3,fill=YELLOW,width=2,tags=('playhead',))
         c.create_polygon(px-7,23,px+7,23,px,36,fill=YELLOW,outline='',tags=('playhead',))
@@ -1541,6 +1582,7 @@ class Studio(tk.Tk):
             return
         if self._pending_resize is not None:
             self.after_cancel(self._pending_resize)
+        if getattr(self,'_wave_poll',None) is not None:self.after_cancel(self._wave_poll)
         self._save_workspace()
         self.autodirector_view.save()
         self._invalidate_preview_audio()
@@ -1778,6 +1820,19 @@ def _preview_zero_frames(out,frames,cancel):
         frames-=n
 
 
+def _editor_wave_peaks(ff,path,start,duration):
+    import array,sys
+    cmd=[str(ff),'-hide_banner','-loglevel','error','-nostdin','-ss',str(start),'-i',str(path),
+         '-t',str(duration),'-map','0:a:0','-vn','-ac','1','-ar','2000','-c:a','pcm_s16le','-f','s16le','-']
+    p=subprocess.run(cmd,capture_output=True,timeout=20,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if p.returncode:return []
+    samples=array.array('h');samples.frombytes(p.stdout[:len(p.stdout)//2*2])
+    if sys.byteorder!='little':samples.byteswap()
+    if not samples:return []
+    count=min(180,len(samples))
+    return [max((abs(x) for x in samples[i*len(samples)//count:(i+1)*len(samples)//count]),default=0)/32768. for i in range(count)]
+
+
 def _editor_track_audio(project,name):
     item=getattr(project,'_cazy_track_settings',{}).get(name,{})
     vol=0. if item.get('mute',False) else max(0.,min(2.,float(item.get('volume',1.))))
@@ -1841,7 +1896,7 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     if not Path(project.music_path).is_file():raise FileNotFoundError('Background music file is missing')
     mixed=folder/'preview.wav'
     delay=round(offset*1000)
-    graph=(f'[1:a:0]aresample={rate},aformat=channel_layouts=stereo,'
+    graph=(f'[1:a:0]aresample={rate},aformat=channel_layouts=stereo,'+
            (music_fx+',' if music_fx else '')+f'volume={volume:.9g},adelay={delay}:all=1[m];'
            '[0:a:0][m]amix=inputs=2:duration=first:normalize=0[out]')
     _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y',
