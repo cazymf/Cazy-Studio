@@ -629,6 +629,7 @@ class Studio(tk.Tk):
         self.status_var.set('Redid edit.')
 
     def _refresh_all(self):
+        self._invalidate_monitor_fx()
         self._invalidate_preview_audio()
         self.selected=min(self.selected,len(self.project.clips)-1)
         self.playhead=min(self.playhead,self.project.duration)
@@ -1438,6 +1439,7 @@ class Studio(tk.Tk):
                     elif frame is not None:
                         stack=self._monitor_fx_stack()
                         if stack:
+                            if not self.playing:self.fx_monitor_button.configure(text='FX: …')
                             self._fx_preview_worker.submit((self._fx_preview_epoch,sequence,frame,self.preview_caption,copy.deepcopy(stack)))
                         else:
                             self._display_monitor_frame(frame,self.preview_caption)
@@ -1586,6 +1588,7 @@ class Studio(tk.Tk):
                 if self.playhead>=self.project.duration-.025:
                     self.playhead=self.project.duration
                     self._stop_preview_audio()
+                    self._invalidate_monitor_fx();self.show_frame()
                 if now-self.frame_last >= 1.0/max(1,self.preview_target):
                     self.frame_last=now
                     self.show_frame();self._update_timeline_playhead();self._update_clock()
