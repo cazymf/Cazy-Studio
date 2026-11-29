@@ -387,6 +387,8 @@ class Studio(tk.Tk):
         self._refresh_all()
 
     def _edit_track_controls(self,track,mode):
+        if track=='video' and mode=='effects':
+            self.open_visual_fx();return
         item=self._track_settings()[track]
         if mode=='volume':
             value=simpledialog.askfloat('Track volume','Volume (0–200%)',initialvalue=item['volume']*100,minvalue=0,maxvalue=200,parent=self)
@@ -402,6 +404,162 @@ class Studio(tk.Tk):
             self._button(win,'Apply audio effect',apply,True).pack(padx=15,pady=(0,15))
             return
         self._refresh_all()
+
+    def open_visual_fx(self):
+        idx,clip,local=self.project.clip_at(self.playhead)
+        if clip is None and self.project.clips:
+            idx=max(0,min(self.selected,len(self.project.clips)-1))
+            clip=self.project.clips[idx];local=0.
+        if clip is None:
+            messagebox.showinfo('Visual FX','Add a video or image first.',parent=self);return
+        if self.playing:self.toggle_play()
+        existing=getattr(self,'_visual_fx_window',None)
+        if existing is not None and existing.winfo_exists():existing.lift();return
+        import io
+        win=tk.Toplevel(self);self._visual_fx_window=win
+        win.title('Cazy Visual FX Engine • Video Track');win.configure(bg=BG)
+        win.geometry('1040x720');win.minsize(820,580);win.transient(self)
+        stack=copy.deepcopy(getattr(self.project,'_cazy_visual_fx',[]))
+        left=tk.Frame(win,bg=CARD);left.pack(side='left',fill='y',padx=10,pady=10)
+        right=tk.Frame(win,bg=CARD);right.pack(side='left',fill='both',expand=True,padx=(0,10),pady=10)
+        self._label(left,'EFFECT STACK • VIDEO TRACK',11,ACCENT2,True).pack(anchor='w',padx=10,pady=8)
+        choice=tk.StringVar(value=quality_engine.VISUAL_FX_NAMES[0])
+        ttk.Combobox(left,textvariable=choice,values=quality_engine.VISUAL_FX_NAMES,state='readonly',width=32).pack(fill='x',padx=10)
+        listing=tk.Listbox(left,bg=CARD2,fg=TEXT,selectbackground=ACCENT,selectforeground=BG,
+                           height=9,width=34,exportselection=False)
+        listing.pack(fill='x',padx=10,pady=8)
+        props=tk.Frame(left,bg=CARD);props.pack(fill='x',padx=10,pady=5)
+        state={'selected':-1,'serial':0,'busy':False,'pending':False,'timer':None,'poll':None,'closed':False,'loading':False}
+        results=queue.Queue();images={'a':None,'b':None,'tk':None}
+        status=tk.StringVar(value='Loading source frame…')
+        self._label(right,'LIVE A/B • CURRENT FRAME',11,ACCENT2,True).pack(anchor='w',padx=12,pady=10)
+        preview=tk.Label(right,bg='#070b13',fg=MUTED,text='Preparing preview')
+        preview.pack(fill='both',expand=True,padx=10,pady=4)
+        split=tk.DoubleVar(value=.5)
+        def paint():
+            if images['a'] is None or images['b'] is None:return
+            a=images['a'];b=images['b'];cut=round(a.width*split.get())
+            merged=b.copy();merged.paste(a.crop((0,0,cut,a.height)),(0,0))
+            draw=ImageDraw.Draw(merged);draw.line((cut,0,cut,merged.height),fill='#ffffff',width=2)
+            merged.thumbnail((max(150,preview.winfo_width()-6),max(100,preview.winfo_height()-6)),Image.Resampling.BILINEAR)
+            images['tk']=ImageTk.PhotoImage(merged);preview.configure(image=images['tk'],text='')
+        preview.bind('<Configure>',lambda e:paint())
+        self._label(right,'Original ← drag divider → Enhanced',9,MUTED).pack(anchor='w',padx=12)
+        tk.Scale(right,from_=0,to=1,resolution=.01,orient='horizontal',variable=split,
+                 showvalue=0,command=lambda _:paint(),bg=CARD,fg=TEXT,highlightthickness=0).pack(fill='x',padx=12)
+        tk.Label(right,textvariable=status,bg=CARD,fg=MUTED,wraplength=580,justify='left').pack(fill='x',padx=12,pady=6)
+        source_path=clip.path;source_time=clip.start+local*clip.speed if clip.kind=='video' else 0.
+        # Keep preview aspect ratio the same as the project, bounded for responsiveness.
+        factor=min(1.,680/max(1,self.project.width),420/max(1,self.project.height))
+        pw=max(2,int(self.project.width*factor)//2*2);ph=max(2,int(self.project.height*factor)//2*2)
+        def start_preview():
+            state['timer']=None
+            if state['closed']:return
+            if state['busy']:state['pending']=True;return
+            state['busy']=True;state['pending']=False;seq=state['serial']
+            current=copy.deepcopy(stack)
+            status.set('Rendering A/B preview…')
+            def worker():
+                try:
+                    pair=quality_engine.visual_fx_preview(engine.get_ffmpeg(),source_path,source_time,current,pw,ph)
+                    results.put((seq,pair,None))
+                except Exception as exc:results.put((seq,None,str(exc)))
+            threading.Thread(target=worker,daemon=True).start()
+        def schedule():
+            state['serial']+=1
+            if state['timer'] is not None:win.after_cancel(state['timer'])
+            state['timer']=win.after(250,start_preview)
+        def poll():
+            if state['closed']:return
+            try:
+                seq,pair,error=results.get_nowait();state['busy']=False
+                if seq==state['serial']:
+                    if error:status.set('Preview: '+error[:700])
+                    else:
+                        images['a']=Image.open(io.BytesIO(pair[0])).convert('RGB')
+                        images['b']=Image.open(io.BytesIO(pair[1])).convert('RGB')
+                        paint();status.set('A/B still frame ready. Export uses the same ordered effects at full resolution.')
+                if state['pending']:start_preview()
+            except queue.Empty:pass
+            state['poll']=win.after(100,poll)
+        def refresh_list(selected=None):
+            listing.delete(0,'end')
+            for item in stack:listing.insert('end',('✓ ' if item.get('enabled',True) else '○ ')+item['name']+'  '+str(round(item.get('amount',50)))+'%')
+            if selected is not None and 0<=selected<len(stack):
+                listing.selection_set(selected);state['selected']=selected
+            else:state['selected']=-1
+        def selected():
+            i=state['selected'];return stack[i] if 0<=i<len(stack) else None
+        def show_props():
+            for ch in props.winfo_children():ch.destroy()
+            item=selected()
+            if item is None:return
+            enabled=tk.BooleanVar(value=item.get('enabled',True))
+            def toggle():
+                item['enabled']=enabled.get();refresh_list(state['selected']);schedule()
+            tk.Checkbutton(props,text='Enabled',variable=enabled,command=toggle,bg=CARD,fg=TEXT,
+                           selectcolor=CARD2,activebackground=CARD).pack(anchor='w')
+            def slider(key,label,lo,hi,default):
+                self._label(props,label,9,MUTED).pack(anchor='w')
+                value=tk.DoubleVar(value=item.get(key,default))
+                def change(raw):
+                    item[key]=float(raw)
+                    if key=='amount':refresh_list(state['selected'])
+                    schedule()
+                tk.Scale(props,from_=lo,to=hi,resolution=1,orient='horizontal',variable=value,
+                         command=change,bg=CARD,fg=TEXT,highlightthickness=0).pack(fill='x')
+            slider('amount','Intensity',0,100,50)
+            if item['name']=='RGB Color Curves':
+                for key in ('red','green','blue'):slider(key,key.title()+' midtone',-100,100,0)
+            if item['name']=='Highlights & Shadows':
+                slider('shadows','Shadows',-100,100,20);slider('highlights','Highlights',-100,100,-10)
+            if item['name']=='3D LUT Import (.cube)':
+                def browse():
+                    p=filedialog.askopenfilename(parent=win,filetypes=[('3D LUT','*.cube')])
+                    if p:item['lut']=p;show_props();schedule()
+                self._button(props,'Choose .cube LUT',browse,small=True).pack(fill='x')
+                self._label(props,Path(item.get('lut','')).name or 'No LUT selected',8,MUTED).pack(anchor='w')
+            if item['name']=='Cinematic Depth of Field':
+                self._label(props,'Center-focus approximation (no AI depth map)',8,MUTED).pack(anchor='w')
+        def on_select(event=None):
+            sel=listing.curselection()
+            if sel:state['selected']=sel[0];show_props()
+        listing.bind('<<ListboxSelect>>',on_select)
+        def add():
+            if len(stack)>=24:return
+            item={'name':choice.get(),'amount':50.,'enabled':True}
+            if item['name']=='3D LUT Import (.cube)':
+                p=filedialog.askopenfilename(parent=win,filetypes=[('3D LUT','*.cube')])
+                if not p:return
+                item['lut']=p
+            stack.append(item);refresh_list(len(stack)-1);show_props();schedule()
+        def remove():
+            i=state['selected']
+            if 0<=i<len(stack):stack.pop(i);refresh_list(min(i,len(stack)-1));show_props();schedule()
+        def move(delta):
+            i=state['selected'];j=i+delta
+            if 0<=i<len(stack) and 0<=j<len(stack):
+                stack[i],stack[j]=stack[j],stack[i];refresh_list(j);show_props();schedule()
+        buttons=tk.Frame(left,bg=CARD);buttons.pack(fill='x',padx=10)
+        for title,callback in [('Add',add),('Remove',remove),('↑',lambda:move(-1)),('↓',lambda:move(1))]:
+            self._button(buttons,title,callback,small=True).pack(side='left',padx=2)
+        def close():
+            state['closed']=True
+            for key in ('timer','poll'):
+                if state[key] is not None:
+                    try:win.after_cancel(state[key])
+                    except tk.TclError:pass
+            win.destroy()
+        def apply():
+            try:clean=quality_engine.visual_fx_validate(stack)
+            except Exception as exc:messagebox.showerror('Visual FX',str(exc),parent=win);return
+            self._snapshot();self.project._cazy_visual_fx=clean
+            self._refresh_all();self.status_var.set(f'Visual FX stack saved • {len(clean)} effects on video track')
+            close()
+        self._button(left,'APPLY FX TO VIDEO TRACK',apply,True).pack(side='bottom',fill='x',padx=10,pady=10)
+        self._button(left,'Cancel',close,small=True).pack(side='bottom',fill='x',padx=10)
+        win.protocol('WM_DELETE_WINDOW',close)
+        refresh_list(0 if stack else None);show_props();schedule();poll()
 
     def _bind_keys(self):
         self.bind_all('<Control-i>',lambda e:self.import_media())
@@ -1386,6 +1544,7 @@ class Studio(tk.Tk):
             data=json.loads(self.project.to_json())
             data['cazy_music_segments']=self._music_segments()
             data['cazy_track_settings']=self._track_settings()
+            data['cazy_visual_fx']=getattr(self.project,'_cazy_visual_fx',[])
             data['cazy_detached_audio']=self._detached_audio()
             data['cazy_audio_links']=[getattr(c,'_cazy_audio_detached',False) for c in self.project.clips]
             Path(path).write_text(json.dumps(data,indent=2),encoding='utf-8')
@@ -1409,10 +1568,14 @@ class Studio(tk.Tk):
             data=json.loads(Path(path).read_text(encoding='utf-8'))
             segments=data.pop('cazy_music_segments',None)
             tracks=data.pop('cazy_track_settings',None)
+            visual_fx=data.pop('cazy_visual_fx',[])
             detached=data.pop('cazy_detached_audio',[])
             links=data.pop('cazy_audio_links',[])
             project=engine.Project.from_json(json.dumps(data))
             if tracks is not None:project._cazy_track_settings=tracks
+            for effect in visual_fx:
+                if effect.get('lut') and not os.path.isabs(effect['lut']):effect['lut']=str((Path(path).resolve().parent/effect['lut']).resolve())
+            project._cazy_visual_fx=visual_fx
             for item in detached:
                 if not os.path.isabs(item['path']):item['path']=str((Path(path).resolve().parent/item['path']).resolve())
             project._cazy_detached_audio=detached
@@ -1735,6 +1898,9 @@ def _editor_ai_base_fps(project,probe):
 
 def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
     if mode not in _EDITOR_RENDER_MODES:raise ValueError('Unknown editor processing pipeline')
+    fx=getattr(project,'_cazy_visual_fx',[])
+    if any(item.get('enabled',True) and float(item.get('amount',50))>0 for item in fx):
+        return _render_editor_visual_fx(project,output,mode,sampling,report,cancel)
     if mode=='Standard editor':
         if getattr(project,'_cazy_music_segments',None) is not None or getattr(project,'_cazy_track_settings',None) is not None or getattr(project,'_cazy_detached_audio',None):
             return _render_editor_segmented_standard(project,output,report,cancel)
@@ -1775,6 +1941,23 @@ def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
         return quality_engine.render_quality(str(master),str(output),opts,
             status=lambda msg:report(msg,35,100),cancel=cancel,
             progress=lambda pct,stage,done,total:report(stage,35+.65*pct,100))
+
+
+def _render_editor_visual_fx(project,output,mode,sampling,report,cancel):
+    stack=quality_engine.visual_fx_validate(project._cazy_visual_fx)
+    bare=copy.deepcopy(project);bare._cazy_visual_fx=[]
+    bare.crf=min(int(project.crf),12)
+    with tempfile.TemporaryDirectory(prefix='cazy_editor_fx_') as folder:
+        master=Path(folder)/'timeline.mp4'
+        _render_editor_pipeline(bare,str(master),mode,sampling,
+            lambda msg,cur,total:report('Timeline master • '+msg,70*cur/max(1,total),100),cancel)
+        if cancel.is_set():raise RuntimeError('Cancelled by user.')
+        report('Applying Visual FX stack',70,100)
+        quality_engine.visual_fx_render(engine.get_ffmpeg(),str(master),str(output),stack,cancel,
+            progress=lambda f,d,t:report('Visual FX • encoding',70+29*f,100),
+            encoder='CPU x264' if mode=='Standard editor' else 'Auto / NVIDIA NVENC',crf=int(project.crf))
+    report('Complete',100,100)
+    return str(output)
 
 
 # ---- Editor audio monitor (Windows native WAV playback, FFmpeg audio-only mix) ----
