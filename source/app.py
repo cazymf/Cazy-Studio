@@ -182,19 +182,18 @@ class Studio(tk.Tk):
 
         self.editor_workspace = tk.Frame(self,bg=BG)
         self.editor_workspace.pack(side='top',fill='both',expand=True)
-        content = tk.Frame(self.editor_workspace,bg=BG)
-        content.pack(side='top',fill='both',expand=True,padx=16,pady=3)
-        content.grid_columnconfigure(0,weight=0,minsize=245)
-        content.grid_columnconfigure(1,weight=1)
-        content.grid_columnconfigure(2,weight=0,minsize=290)
-        content.grid_rowconfigure(0,weight=1)
+        self.workspace_split=tk.PanedWindow(self.editor_workspace,orient='vertical',bg=BORDER,sashwidth=7,opaqueresize=True,bd=0)
+        self.workspace_split.pack(fill='both',expand=True,padx=16,pady=3)
+        content=tk.PanedWindow(self.workspace_split,orient='horizontal',bg=BORDER,sashwidth=7,opaqueresize=True,bd=0)
+        self.content_split=content
+        self.workspace_split.add(content,minsize=200,stretch='always')
         self.media_panel = tk.Frame(content,bg=CARD,highlightbackground=BORDER,highlightthickness=1,width=245)
-        self.media_panel.grid(row=0,column=0,sticky='nsew',padx=(0,9))
+        content.add(self.media_panel,minsize=130,width=245,stretch='never')
         self.media_panel.pack_propagate(False)
         self.preview_panel = tk.Frame(content,bg=CARD,highlightbackground=BORDER,highlightthickness=1)
-        self.preview_panel.grid(row=0,column=1,sticky='nsew',padx=(0,9))
+        content.add(self.preview_panel,minsize=180,stretch='always')
         self.inspect_panel = tk.Frame(content,bg=CARD,highlightbackground=BORDER,highlightthickness=1,width=290)
-        self.inspect_panel.grid(row=0,column=2,sticky='nsew')
+        content.add(self.inspect_panel,minsize=170,width=290,stretch='never')
         self.inspect_panel.pack_propagate(False)
 
         self._label(self.media_panel,'MEDIA LIBRARY',11,ACCENT2,True).pack(anchor='w',padx=14,pady=(16,11))
@@ -258,8 +257,8 @@ class Studio(tk.Tk):
         self.inspect_content=tk.Frame(self.inspect_panel,bg=CARD)
         self.inspect_content.pack(fill='both',expand=True,padx=14,pady=4)
 
-        timeline_shell=tk.Frame(self.editor_workspace,bg=CARD,highlightbackground=BORDER,highlightthickness=1,height=272)
-        timeline_shell.pack(side='bottom',fill='x',padx=16,pady=(5,0))
+        timeline_shell=tk.Frame(self.workspace_split,bg=CARD,highlightbackground=BORDER,highlightthickness=1,height=330)
+        self.workspace_split.add(timeline_shell,minsize=240,height=330,stretch='never')
         timeline_shell.pack_propagate(False)
         th=tk.Frame(timeline_shell,bg=CARD)
         th.pack(fill='x',padx=12,pady=(10,6))
@@ -274,10 +273,22 @@ class Studio(tk.Tk):
                  command=lambda _:self._draw_timeline(),length=140,bd=0,sliderrelief='flat',
                  highlightthickness=0,bg=CARD,fg=TEXT,troughcolor=CARD2,showvalue=False).pack(side='right')
 
-        self.timeline=tk.Canvas(timeline_shell,bg='#0c1423',height=178,highlightthickness=0)
-        self.timeline.pack(fill='both',expand=True,padx=11)
+        self._button(th,'Reset Layout',self.reset_workspace,small=True).pack(side='left',padx=3)
+        timeline_body=tk.Frame(timeline_shell,bg=CARD)
+        timeline_body.pack(fill='both',expand=True,padx=11)
+        self.track_header=tk.Canvas(timeline_body,bg=CARD,width=110,highlightthickness=0)
+        self.track_header.pack(side='left',fill='y')
+        self.track_header.bind('<Button-1>',self._track_header_click)
+        self.track_header.bind('<B1-Motion>',self._track_header_drag)
+        self.track_header.bind('<ButtonRelease-1>',lambda e:setattr(self,'_track_resize',None))
+        self.track_weights=[1.35,1.,1.]
+        self.timeline=tk.Canvas(timeline_body,bg='#0c1423',height=240,highlightthickness=0)
+        self.timeline.pack(side='left',fill='both',expand=True)
         sb=tk.Scrollbar(timeline_shell,orient='horizontal',command=self.timeline.xview)
-        sb.pack(fill='x',padx=11,pady=(0,5))
+        sb.pack(fill='x',padx=(121,11),pady=(0,5))
+        self.after(200,self._restore_workspace)
+        self._wave_cache={};self._wave_pending=set();self._wave_results=queue.Queue()
+        self._wave_poll=self.after(250,self._poll_waveforms)
         self.timeline.configure(xscrollcommand=sb.set)
         self.timeline.bind('<Button-1>',self._timeline_click)
         self.timeline.bind('<B1-Motion>',self._timeline_drag)
@@ -294,6 +305,103 @@ class Studio(tk.Tk):
         self.status_label=tk.Label(footer,textvariable=self.status_var,bg=BG,fg=MUTED,font=('Segoe UI',9),anchor='w')
         self.status_label.pack(side='left',fill='x',expand=True)
         self._label(footer,'QUALITY LAB  •  SOURCE MATCHING  •  HIGH-FPS MONITOR  •  S TO SPLIT',8,MUTED,bg=BG).pack(side='right')
+
+    def _workspace_path(self):
+        return Path(os.environ.get('LOCALAPPDATA') or Path.home()/'.cazy_studio')/'CazyStudio'/'workspace.json'
+
+    def _save_workspace(self):
+        try:
+            path=self._workspace_path();path.parent.mkdir(parents=True,exist_ok=True)
+            data={'vertical':self.workspace_split.sash_coord(0)[1]/max(1,self.workspace_split.winfo_height()),
+                  'horizontal':[self.content_split.sash_coord(i)[0]/max(1,self.content_split.winfo_width()) for i in (0,1)],
+                  'tracks':self.track_weights}
+            path.write_text(json.dumps(data),encoding='utf-8')
+        except (OSError,ValueError,tk.TclError):pass
+
+    def _restore_workspace(self):
+        try:
+            data=json.loads(self._workspace_path().read_text(encoding='utf-8'))
+            self.update_idletasks()
+            v=float(data['vertical']);h=[float(x) for x in data['horizontal']]
+            self.workspace_split.sash_place(0,0,int(self.workspace_split.winfo_height()*v))
+            for i in (0,1):self.content_split.sash_place(i,int(self.content_split.winfo_width()*h[i]),0)
+            weights=[float(x) for x in data.get('tracks',[1.35,1.,1.])]
+            if len(weights)==3 and all(math.isfinite(x) and x>0 for x in weights):self.track_weights=weights
+            self._draw_timeline()
+        except (OSError,ValueError,KeyError,IndexError,TypeError,tk.TclError):pass
+
+    def reset_workspace(self):
+        self.update_idletasks()
+        self.workspace_split.sash_place(0,0,max(200,self.workspace_split.winfo_height()-330))
+        self.content_split.sash_place(0,245,0)
+        self.content_split.sash_place(1,max(430,self.content_split.winfo_width()-290),0)
+        self.track_weights=[1.35,1.,1.]
+        self._draw_timeline();self._save_workspace()
+
+    def _track_rows(self):
+        height=max(170,self.timeline.winfo_height())
+        usable=height-30
+        total=sum(self.track_weights)
+        a=24
+        rows=[]
+        for weight in self.track_weights:
+            b=a+usable*weight/total
+            rows.append((a,b));a=b
+        return rows
+
+    def _track_header_click(self,event):
+        rows=self._track_rows()
+        self._track_resize=None
+        for i in (0,1):
+            if abs(event.y-rows[i][1])<=4:
+                self._track_resize=(i,event.y,list(self.track_weights));return
+        for i,(a,b) in enumerate(rows):
+            if a<=event.y<b:
+                track=('video','gameplay','music')[i]
+                if event.y<a+19:return
+                if event.x<35:self._toggle_track_mute(track)
+                elif event.x<72:self._edit_track_controls(track,'volume')
+                else:self._edit_track_controls(track,'effects')
+                return
+
+    def _track_header_drag(self,event):
+        drag=getattr(self,'_track_resize',None)
+        if not drag:return
+        i,y,old=drag
+        delta=(event.y-y)*sum(old)/max(1,self.timeline.winfo_height()-30)
+        delta=max(.45-old[i],min(old[i+1]-.45,delta))
+        self.track_weights=list(old)
+        self.track_weights[i]+=delta;self.track_weights[i+1]-=delta
+        self._draw_timeline()
+
+    def _track_settings(self):
+        settings=getattr(self.project,'_cazy_track_settings',None)
+        if settings is None:
+            settings={name:{'mute':False,'volume':1.,'effect':'None'} for name in ('video','gameplay','music')}
+            self.project._cazy_track_settings=settings
+        return settings
+
+    def _toggle_track_mute(self,track):
+        self._snapshot()
+        item=self._track_settings()[track];item['mute']=not item['mute']
+        self._refresh_all()
+
+    def _edit_track_controls(self,track,mode):
+        item=self._track_settings()[track]
+        if mode=='volume':
+            value=simpledialog.askfloat('Track volume','Volume (0–200%)',initialvalue=item['volume']*100,minvalue=0,maxvalue=200,parent=self)
+            if value is None:return
+            self._snapshot();item['volume']=value/100.
+        else:
+            win=tk.Toplevel(self);win.title(track.title()+' effects');win.transient(self)
+            var=tk.StringVar(value=item['effect'])
+            choices=['None','Bass boost','Voice clarity','Low-pass','Compressor']
+            ttk.Combobox(win,textvariable=var,values=choices,state='readonly').pack(padx=15,pady=15)
+            def apply():
+                self._snapshot();item['effect']=var.get();self._refresh_all();win.destroy()
+            self._button(win,'Apply audio effect',apply,True).pack(padx=15,pady=(0,15))
+            return
+        self._refresh_all()
 
     def _bind_keys(self):
         self.bind_all('<Control-i>',lambda e:self.import_media())
@@ -350,6 +458,7 @@ class Studio(tk.Tk):
         if self.project.clips and not messagebox.askyesno('New project','Start a new project? Unsaved changes will be lost.'):
             return
         self.project=engine.Project()
+        self._audio_selected=-1
         self._music_selected=-1
         self.project_file=None
         self.selected=-1
@@ -395,7 +504,7 @@ class Studio(tk.Tk):
             if first_clip and info.kind=='video':
                 self.project.width,self.project.height,self.project.fps=preview_tools.source_project_format(
                     info.width,info.height,info.fps)
-            self._music_selected=-1
+            self._music_selected=-1;self._audio_selected=-1
             self.selected=len(self.project.clips)-1
             self.seek(self.project.position_of(self.selected))
             self._refresh_all()
@@ -433,7 +542,7 @@ class Studio(tk.Tk):
         self.project.music_path=p
         self.project.music_offset=0.0
         self.project._cazy_music_segments=[{'path':p,'position':0.,'start':0.,'duration':length,'volume':float(self.project.music_volume),'fade_in':0.,'fade_out':0.}]
-        self._music_selected=0
+        self._music_selected=0;self._audio_selected=-1
         self.selected=-1
         if p not in self.media_paths:
             self.media_paths.append(p)
@@ -473,6 +582,10 @@ class Studio(tk.Tk):
     def _show_inspector(self):
         for ch in self.inspect_content.winfo_children():ch.destroy()
         self.inspect_content.grid_columnconfigure(1,weight=1)
+        if getattr(self,'_audio_selected',-1)>=0:
+            if self._audio_selected<len(self._detached_audio()):
+                self._music_inspector();return
+            self._audio_selected=-1
         if getattr(self,'_music_selected',-1)>=0:
             segments=self._music_segments()
             if self._music_selected<len(segments):
@@ -525,16 +638,18 @@ class Studio(tk.Tk):
         return segments
 
     def _music_inspector(self):
-        segments=self._music_segments()
-        self._label(self.inspect_content,'MUSIC CLIP',10,ACCENT2,True).pack(anchor='w')
+        detached=getattr(self,'_audio_selected',-1)>=0
+        segments=self._detached_audio() if detached else self._music_segments()
+        self._label(self.inspect_content,'GAMEPLAY AUDIO' if detached else 'MUSIC CLIP',10,ACCENT2,True).pack(anchor='w')
         self._button(self.inspect_content,'Choose Audio',self.pick_music,small=True).pack(anchor='w')
         self._button(self.inspect_content,'Random Shared Song',self.pick_random_music,small=True).pack(anchor='w',pady=3)
         self._button(self.inspect_content,'Music Hunter',self.open_editor_music_hunter,small=True).pack(anchor='w')
         if not segments:return
-        idx=getattr(self,'_music_selected',-1)
+        idx=getattr(self,'_audio_selected' if detached else '_music_selected',-1)
         if not 0<=idx<len(segments):idx=0
         item=segments[idx]
-        self._music_selected=idx
+        if detached:self._audio_selected=idx
+        else:self._music_selected=idx
         self._label(self.inspect_content,Path(item['path']).name[:35],9,MUTED).pack(anchor='w',pady=8)
         self._music_vars={}
         for key,label in [('position','Timeline position (s)'),('start','Source trim in (s)'),('duration','Duration (s)'),('volume','Volume (0–2; 0 = mute)'),('fade_in','Fade in (s)'),('fade_out','Fade out (s)')]:
@@ -544,15 +659,16 @@ class Studio(tk.Tk):
             ttk.Entry(self.inspect_content,textvariable=v,style='Field.TEntry').pack(fill='x',pady=2)
         self._button(self.inspect_content,'Apply Music Settings',self.apply_music,small=True).pack(fill='x',pady=5)
         self._button(self.inspect_content,'Split at Playhead',self.split_at_playhead,small=True).pack(fill='x',pady=3)
-        self._button(self.inspect_content,'Remove Music Clip',self.remove_music,small=True).pack(fill='x')
+        self._button(self.inspect_content,'Remove Audio Clip',self.remove_music,small=True).pack(fill='x')
+        if detached:self._button(self.inspect_content,'Relink to Video',self._relink_game_audio,small=True).pack(fill='x',pady=3)
 
     def apply_music(self):
         try:
-            item=self._music_segments()[self._music_selected]
+            items,idx=self._selected_audio_items();item=items[idx]
             vals={k:float(v.get()) for k,v in self._music_vars.items()}
             if not all(math.isfinite(x) for x in vals.values()) or any(x<0 for x in vals.values()) or not 0<=vals['volume']<=2 or vals['duration']<.01:
                 raise ValueError('Invalid music settings.')
-            if vals['start']+vals['duration']>engine.probe(item['path']).duration+.02:
+            if vals['start']+vals['duration']*item.get('speed',1.)>engine.probe(item['path']).duration+.02:
                 raise ValueError('Music trim exceeds source duration.')
             if vals['fade_in']+vals['fade_out']>vals['duration']:
                 raise ValueError('Fades exceed clip duration.')
@@ -561,12 +677,12 @@ class Studio(tk.Tk):
         except Exception as exc:messagebox.showerror('Music settings',str(exc))
 
     def remove_music(self):
-        segments=self._music_segments()
-        idx=getattr(self,'_music_selected',-1)
+        detached=getattr(self,'_audio_selected',-1)>=0
+        segments,idx=self._selected_audio_items()
         if not 0<=idx<len(segments):return
         self._snapshot();segments.pop(idx)
-        self._music_selected=-1
-        self.project.music_path=segments[0]['path'] if segments else ''
+        self._audio_selected=-1;self._music_selected=-1
+        if not detached:self.project.music_path=segments[0]['path'] if segments else ''
         self._refresh_all()
 
     def natural_slow_motion(self):
@@ -604,7 +720,7 @@ class Studio(tk.Tk):
         except Exception as exc:messagebox.showerror('Invalid clip settings',str(exc))
 
     def remove_clip(self):
-        if getattr(self,'_music_selected',-1)>=0:
+        if getattr(self,'_music_selected',-1)>=0 or getattr(self,'_audio_selected',-1)>=0:
             self.remove_music();return
         if self.selected < 0 or self.selected >= len(self.project.clips): return
         self._snapshot();self.project.clips.pop(self.selected)
@@ -616,7 +732,9 @@ class Studio(tk.Tk):
     def duplicate_clip(self):
         if self.selected<0:return
         self._snapshot()
-        self.project.clips.insert(self.selected+1,copy.deepcopy(self.project.clips[self.selected]))
+        duplicate=copy.deepcopy(self.project.clips[self.selected])
+        if getattr(duplicate,'_cazy_audio_detached',False):duplicate._cazy_audio_detached=False
+        self.project.clips.insert(self.selected+1,duplicate)
         self.selected+=1;self._refresh_all()
 
     def move_clip(self,direction):
@@ -627,32 +745,119 @@ class Studio(tk.Tk):
         self.selected=j;self._refresh_all()
 
     def split_at_playhead(self):
-        mi=getattr(self,'_music_selected',-1)
+        detached=getattr(self,'_audio_selected',-1)>=0
+        segments,mi=self._selected_audio_items()
         if mi>=0:
-            segments=self._music_segments()
             if mi>=len(segments):return
             item=segments[mi];cut=self.playhead-item['position']
             if not .01<cut<item['duration']-.01:return
             self._snapshot()
-            right=dict(item,position=item['position']+cut,start=item['start']+cut,duration=item['duration']-cut,fade_in=0.)
+            right=dict(item,position=item['position']+cut,start=item['start']+cut*item.get('speed',1.),duration=item['duration']-cut,fade_in=0.)
             item['duration']=cut;item['fade_out']=0.
             item['fade_in']=min(item['fade_in'],cut)
             right['fade_out']=min(right['fade_out'],right['duration'])
-            segments.insert(mi+1,right);self._music_selected=mi+1
+            segments.insert(mi+1,right)
+            if detached:self._audio_selected=mi+1
+            else:self._music_selected=mi+1
             self._refresh_all();return
         idx, c,local=self.project.clip_at(self.playhead)
         if c is None:return
         self._snapshot()
+        detached_link=getattr(c,'_cazy_audio_detached',False)
         if engine.split_clip(self.project,idx,self.playhead):
+            if detached_link:
+                for part in self.project.clips[idx:idx+2]:part._cazy_audio_detached=detached_link
             self.selected=idx+1;self._refresh_all();self.status_var.set('Split at playhead.')
         else:
             self.undo_stack.pop()
             self.status_var.set('Move the playhead inside a clip to split.')
 
+    def _detached_audio(self):
+        items=getattr(self.project,'_cazy_detached_audio',None)
+        if items is None:items=self.project._cazy_detached_audio=[]
+        return items
+
+    def _unlink_game_audio(self):
+        i=self.selected
+        if not 0<=i<len(self.project.clips):return
+        clip=self.project.clips[i]
+        if clip.kind!='video' or not self._has_game_audio(clip) or getattr(clip,'_cazy_audio_detached',False):return
+        self._snapshot()
+        import uuid
+        link=uuid.uuid4().hex
+        clip._cazy_audio_detached=link
+        self._detached_audio().append({'path':clip.path,'position':self.project.position_of(i),
+            'start':clip.start,'duration':clip.duration,'speed':clip.speed,'volume':clip.volume,
+            'fade_in':0.,'fade_out':0.,'link':link})
+        self._audio_selected=len(self._detached_audio())-1
+        self.selected=-1;self._music_selected=-1
+        self._refresh_all()
+
+    def _relink_game_audio(self):
+        idx=getattr(self,'_audio_selected',-1)
+        items=self._detached_audio()
+        if not 0<=idx<len(items):return
+        item=items[idx]
+        matches=[c for c in self.project.clips if getattr(c,'_cazy_audio_detached',False)==item.get('link')]
+        if not matches:
+            messagebox.showinfo('Link audio','Original video clip is no longer available.');return
+        self._snapshot()
+        for clip in matches:clip._cazy_audio_detached=False
+        items[:]=[m for m in items if m.get('link')!=item.get('link')]
+        self._audio_selected=-1;self._refresh_all()
+
+    def _selected_audio_items(self):
+        if getattr(self,'_audio_selected',-1)>=0:return self._detached_audio(),self._audio_selected
+        return self._music_segments(),getattr(self,'_music_selected',-1)
+
+    def _poll_waveforms(self):
+        dirty=False
+        while True:
+            try:key,peaks=self._wave_results.get_nowait()
+            except queue.Empty:break
+            self._wave_pending.discard(key)
+            if len(self._wave_cache)>=128:self._wave_cache.pop(next(iter(self._wave_cache)))
+            self._wave_cache[key]=peaks;dirty=True
+        if dirty:self._draw_timeline()
+        self._wave_poll=self.after(250,self._poll_waveforms)
+
+    def _draw_audio_wave(self,path,start,duration,left,right,top,bottom):
+        if right-left<25 or bottom-top<12 or not 0<duration<=180:return
+        key=(str(path),round(float(start),3),round(float(duration),3))
+        peaks=self._wave_cache.get(key)
+        if peaks is None:
+            if key in self._wave_pending or len(self._wave_pending)>=2:return
+            self._wave_pending.add(key)
+            def work():
+                result=[]
+                try:
+                    ff=engine.get_ffmpeg()
+                    result=_editor_wave_peaks(ff,key[0],key[1],key[2])
+                except Exception:pass
+                self._wave_results.put((key,result))
+            threading.Thread(target=work,daemon=True).start()
+            return
+        if not peaks:return
+        center=(top+bottom)/2;half=(bottom-top)/2
+        n=min(len(peaks),max(1,int((right-left)/3)))
+        for i in range(n):
+            v=max(peaks[i*len(peaks)//n:(i+1)*len(peaks)//n],default=0.)
+            x=left+(i+.5)*(right-left)/n
+            amp=min(half,half*v*2.5)
+            self.timeline.create_line(x,center-amp,x,center+amp,fill='#9fc7dc')
+
+    def _has_game_audio(self,clip):
+        cache=getattr(self,'_game_audio_cache',None)
+        if cache is None:cache=self._game_audio_cache={}
+        if clip.path not in cache:
+            try:cache[clip.path]=bool(engine.probe(clip.path).has_audio)
+            except Exception:cache[clip.path]=False
+        return cache[clip.path]
+
     def _timeline_params(self):
         width=max(560,self.timeline.winfo_width())
-        pps=(width-105)/max(self.project.duration,15.)*self.zoom.get()
-        return 75.,pps
+        pps=(width-40)/max(self.project.duration,15.)*self.zoom.get()
+        return 8.,pps
 
     def _draw_timeline(self):
         if not hasattr(self,'timeline'):return
@@ -660,13 +865,25 @@ class Studio(tk.Tk):
         c=canvas
         c.delete('all')
         t0,pps=self._timeline_params()
-        music_end=max((m['position']+m['duration'] for m in self._music_segments()),default=0.)
+        music_end=max((m['position']+m['duration'] for m in self._music_segments()+self._detached_audio()),default=0.)
         w=max(c.winfo_width(),int(t0 + max(self.project.duration,music_end,15)*pps+50))
-        c.configure(scrollregion=(0,0,w,176))
-        c.create_rectangle(0,0,w,176,fill='#0c1423',outline='')
-        c.create_rectangle(0,0,68,176,fill='#141d2d',outline='')
-        c.create_text(10,88,text='VIDEO',anchor='w',fill=ACCENT2,font=('Segoe UI',9,'bold'))
-        c.create_text(10,156,text='MUSIC',anchor='w',fill=MUTED,font=('Segoe UI',9,'bold'))
+        rows=self._track_rows()
+        (va,vb),(ga,gb),(ma,mb)=rows
+        height=int(mb+6)
+        c.configure(scrollregion=(0,0,w,height))
+        c.create_rectangle(0,0,w,height,fill='#0c1423',outline='')
+        hdr=self.track_header;hdr.delete('all')
+        settings=self._track_settings()
+        for i,(y1,y2) in enumerate(rows):
+            name=('video','gameplay','music')[i];label=('VIDEO','GAME AUDIO','MUSIC')[i]
+            hdr.create_rectangle(0,y1,109,y2,fill=CARD,outline=BORDER)
+            hdr.create_text(5,y1+9,text=label,anchor='w',fill=ACCENT2,font=('Segoe UI',8,'bold'))
+            for x1,x2,label in ((3,33,'M'),(37,70,'Vol'),(74,106,'FX')):
+                active=label=='M' and settings[name]['mute']
+                hdr.create_rectangle(x1,y1+19,x2,min(y2-3,y1+39),fill=RED if active else CARD2,outline=BORDER)
+                hdr.create_text((x1+x2)/2,min(y2-11,y1+29),text=label,fill=TEXT,font=('Segoe UI',8))
+            if i<2:hdr.create_line(0,y2,109,y2,fill=ACCENT,width=2)
+        for y1,y2 in rows:c.create_rectangle(0,y1,w-6,y2,fill='#111a2c',outline='#30435d')
         total=max(15,self.project.duration,music_end)
         if total<40:step=5
         elif total<120:step=10
@@ -674,31 +891,40 @@ class Studio(tk.Tk):
         else:step=60
         for s in range(0,int(total)+step,step):
             x=t0+s*pps
-            c.create_line(x,23,x,173,fill='#223148')
+            c.create_line(x,23,x,height-3,fill='#223148')
             c.create_text(x+4,9,text=engine.fmt_time(s)[:-3],anchor='nw',fill=MUTED,font=('Consolas',9))
-        c.create_rectangle(70,43,w-6,120,fill='#111a2c',outline='#30435d')
-        c.create_rectangle(70,133,w-6,173,fill='#111a2c',outline='#30435d')
         x=t0
         for i,clip in enumerate(self.project.clips):
             cw=max(2,clip.duration*pps)
             selected=(i==self.selected)
             col='#7051b8' if selected else ('#3a6593' if clip.kind=='video' else '#427e6d')
-            c.create_rectangle(x+1,48,x+cw-1,116,fill=col,outline=ACCENT if selected else '#516d88',width=2 if selected else 1)
+            c.create_rectangle(x+1,va+3,x+cw-1,vb-3,fill=col,outline=ACCENT if selected else '#516d88',width=2 if selected else 1)
             if cw>40:
                 name=clip.label[:max(2,int(cw/8))]
-                c.create_text(x+8,68,anchor='w',text=name,fill='#f1f5ff',font=('Segoe UI',10,'bold'))
+                c.create_text(x+8,va+13,anchor='w',text=name,fill='#f1f5ff',font=('Segoe UI',10,'bold'))
             if cw>80:
-                c.create_text(x+8,92,anchor='w',text=f'{clip.duration:.1f}s  •  {clip.speed:g}×',fill='#c6d4ec',font=('Segoe UI',9))
+                c.create_text(x+8,min(vb-9,va+33),anchor='w',text=f'{clip.duration:.1f}s  •  {clip.speed:g}×',fill='#c6d4ec',font=('Segoe UI',9))
+            if clip.kind=='video' and self._has_game_audio(clip) and not getattr(clip,'_cazy_audio_detached',False):
+                c.create_rectangle(x+1,ga+3,x+cw-1,gb-3,fill='#31577b',outline=ACCENT if selected else '#6b99be')
+                if cw>45:c.create_text(x+6,ga+11,text='Linked audio',anchor='w',fill=TEXT,font=('Segoe UI',8))
+                self._draw_audio_wave(clip.path,clip.start,clip.end-clip.start,x+3,x+cw-3,ga+20,gb-5)
             x+=cw
+        for i,item in enumerate(self._detached_audio()):
+            mx=t0+item['position']*pps;ex=mx+item['duration']*pps
+            active=i==getattr(self,'_audio_selected',-1)
+            c.create_rectangle(mx,ga+3,ex,gb-3,fill='#426b9b',outline=ACCENT if active else '#8bb9ee',width=2 if active else 1)
+            if ex-mx>45:c.create_text(mx+5,ga+11,text='Unlinked audio',anchor='w',fill=TEXT,font=('Segoe UI',8))
+            self._draw_audio_wave(item['path'],item['start'],item['duration']*item.get('speed',1.),mx+3,ex-3,ga+20,gb-5)
         for i,item in enumerate(self._music_segments()):
             mx=t0+item['position']*pps
             ex=mx+item['duration']*pps
             active=i==getattr(self,'_music_selected',-1)
-            c.create_rectangle(mx,139,ex,169,fill='#247c70' if active else '#1b655d',outline='#6ce3c2',width=2 if active else 1)
+            c.create_rectangle(mx,ma+3,ex,mb-3,fill='#247c70' if active else '#1b655d',outline='#6ce3c2',width=2 if active else 1)
             if ex-mx>45:
-                c.create_text(mx+5,154,text=('♫ '+Path(item['path']).name)[:max(3,int((ex-mx)/8))],fill='#d6fff2',anchor='w',font=('Segoe UI',9))
+                c.create_text(mx+5,ma+12,text=('♫ '+Path(item['path']).name)[:max(3,int((ex-mx)/8))],fill='#d6fff2',anchor='w',font=('Segoe UI',9))
+            self._draw_audio_wave(item['path'],item['start'],item['duration'],mx+3,ex-3,ma+22,mb-5)
         px=t0+self.playhead*pps
-        c.create_line(px,24,px,173,fill=YELLOW,width=2,tags=('playhead',))
+        c.create_line(px,24,px,height-3,fill=YELLOW,width=2,tags=('playhead',))
         c.create_polygon(px-7,23,px+7,23,px,36,fill=YELLOW,outline='',tags=('playhead',))
 
     def _update_timeline_playhead(self):
@@ -708,7 +934,7 @@ class Studio(tk.Tk):
         c=self.timeline
         ids=c.find_withtag('playhead')
         if len(ids)>=2:
-            c.coords(ids[0],px,24,px,173)
+            c.coords(ids[0],px,24,px,self._track_rows()[-1][1])
             c.coords(ids[1],px-7,23,px+7,23,px,36)
 
     def _time_at_canvas_x(self,x):
@@ -720,7 +946,17 @@ class Studio(tk.Tk):
         t0,pps=self._timeline_params()
         x=self.timeline.canvasx(event.x)
         t=max(0.,(x-t0)/pps)
-        if 133<=event.y<=173:
+        (va,vb),(ga,gb),(ma,mb)=self._track_rows()
+        self._audio_selected=-1
+        if ga<=event.y<=gb:
+            for i,item in reversed(list(enumerate(self._detached_audio()))):
+                left=t0+item['position']*pps;right=left+item['duration']*pps
+                if left-2<=x<=right+2:
+                    self.selected=-1;self._music_selected=-1;self._audio_selected=i
+                    mode='left' if abs(x-left)<=7 else 'right' if abs(x-right)<=7 else 'move'
+                    self._timeline_edit=('audio',i,mode,x,pps,dict(item),False)
+                    self.seek(min(t,self.project.duration));self._show_inspector();self._draw_timeline();return
+        if ma<=event.y<=mb:
             self.selected=-1
             self._music_selected=-1
             for i,item in reversed(list(enumerate(self._music_segments()))):
@@ -733,9 +969,9 @@ class Studio(tk.Tk):
             self.seek(min(t,self.project.duration));self._show_inspector();self._draw_timeline()
             return
         self._music_selected=-1
-        if 43<=event.y<=123:
+        if va<=event.y<=vb or ga<=event.y<=gb:
             idx,clip,_=self.project.clip_at(min(t,self.project.duration))
-            if event.state & 0x4:
+            if va<=event.y<=vb and event.state & 0x4:
                 for i,c in enumerate(self.project.clips):
                     left=t0+self.project.position_of(i)*pps
                     right=left+c.duration*pps
@@ -764,13 +1000,14 @@ class Studio(tk.Tk):
             clip.speed=max(.1,min(4.,duration*speed/max(.001,duration+delta)))
             self.status_var.set(f'Rate stretch: {clip.speed:.3f}×  |  {clip.duration:.2f}s')
         else:
-            item=self._music_segments()[i]
+            item=(self._detached_audio() if kind=='audio' else self._music_segments())[i]
+            speed=original.get('speed',1.)
             if mode=='move':item['position']=max(0.,original['position']+delta)
             elif mode=='left':
-                shift=max(-min(original['position'],original['start']),min(original['duration']-.01,delta))
-                item.update(position=original['position']+shift,start=original['start']+shift,duration=original['duration']-shift)
+                shift=max(-min(original['position'],original['start']/speed),min(original['duration']-.01,delta))
+                item.update(position=original['position']+shift,start=original['start']+shift*speed,duration=original['duration']-shift)
             else:
-                try:limit=engine.probe(item['path']).duration-original['start']
+                try:limit=(engine.probe(item['path']).duration-original['start'])/speed
                 except Exception:limit=original['duration']
                 item['duration']=max(.01,min(limit,original['duration']+delta))
             item['fade_in']=min(original['fade_in'],item['duration'])
@@ -787,7 +1024,12 @@ class Studio(tk.Tk):
         self._timeline_edit=None
         menu=tk.Menu(self,tearoff=0)
         menu.add_command(label='Split at Playhead',command=self.split_at_playhead)
-        if 133<=event.y<=173:
+        if getattr(self,'_audio_selected',-1)>=0:
+            menu.add_command(label='Relink to Video',command=self._relink_game_audio)
+            menu.add_command(label='Remove Audio Clip',command=self.remove_music)
+        elif self._track_rows()[1][0]<=event.y<=self._track_rows()[1][1]:
+            menu.add_command(label='Unlink Gameplay Audio',command=self._unlink_game_audio)
+        elif self._track_rows()[2][0]<=event.y<=self._track_rows()[2][1]:
             menu.add_command(label='Remove Music Clip',command=self.remove_music)
         else:
             menu.add_command(label='Duplicate Clip',command=self.duplicate_clip)
@@ -1143,6 +1385,9 @@ class Studio(tk.Tk):
         try:
             data=json.loads(self.project.to_json())
             data['cazy_music_segments']=self._music_segments()
+            data['cazy_track_settings']=self._track_settings()
+            data['cazy_detached_audio']=self._detached_audio()
+            data['cazy_audio_links']=[getattr(c,'_cazy_audio_detached',False) for c in self.project.clips]
             Path(path).write_text(json.dumps(data,indent=2),encoding='utf-8')
             self.project_file=path
             self.status_var.set('Project saved: '+Path(path).name)
@@ -1163,7 +1408,16 @@ class Studio(tk.Tk):
         try:
             data=json.loads(Path(path).read_text(encoding='utf-8'))
             segments=data.pop('cazy_music_segments',None)
+            tracks=data.pop('cazy_track_settings',None)
+            detached=data.pop('cazy_detached_audio',[])
+            links=data.pop('cazy_audio_links',[])
             project=engine.Project.from_json(json.dumps(data))
+            if tracks is not None:project._cazy_track_settings=tracks
+            for item in detached:
+                if not os.path.isabs(item['path']):item['path']=str((Path(path).resolve().parent/item['path']).resolve())
+            project._cazy_detached_audio=detached
+            for clip,link in zip(project.clips,links):clip._cazy_audio_detached=link
+            self._audio_selected=-1
             if segments is not None:
                 for item in segments:
                     if not os.path.isabs(item['path']):item['path']=str((Path(path).resolve().parent/item['path']).resolve())
@@ -1328,6 +1582,8 @@ class Studio(tk.Tk):
             return
         if self._pending_resize is not None:
             self.after_cancel(self._pending_resize)
+        if getattr(self,'_wave_poll',None) is not None:self.after_cancel(self._wave_poll)
+        self._save_workspace()
         self.autodirector_view.save()
         self._invalidate_preview_audio()
         self.preview_decoder.close()
@@ -1383,7 +1639,7 @@ def _editor_fast_render(project,output,report,cancel,master=False):
     """GPU-accelerated editor timeline; captions stay with the established renderer."""
     if any(str(getattr(c,'caption','')).strip() for c in project.clips):
         report('Captions detected — using original editor renderer',0,100)
-        if getattr(project,'_cazy_music_segments',None) is not None:
+        if getattr(project,'_cazy_music_segments',None) is not None or getattr(project,'_cazy_track_settings',None) is not None or getattr(project,'_cazy_detached_audio',None):
             return _render_editor_segmented_standard(project,str(output),report,cancel)
         return engine.render(project,str(output),report,cancel)
     w,h,fps=int(project.width),int(project.height),int(project.fps)
@@ -1480,7 +1736,7 @@ def _editor_ai_base_fps(project,probe):
 def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
     if mode not in _EDITOR_RENDER_MODES:raise ValueError('Unknown editor processing pipeline')
     if mode=='Standard editor':
-        if getattr(project,'_cazy_music_segments',None) is not None:
+        if getattr(project,'_cazy_music_segments',None) is not None or getattr(project,'_cazy_track_settings',None) is not None or getattr(project,'_cazy_detached_audio',None):
             return _render_editor_segmented_standard(project,output,report,cancel)
         return engine.render(project,output,report,cancel)
     if mode=='NVIDIA Fast':
@@ -1564,6 +1820,26 @@ def _preview_zero_frames(out,frames,cancel):
         frames-=n
 
 
+def _editor_wave_peaks(ff,path,start,duration):
+    import array,sys
+    cmd=[str(ff),'-hide_banner','-loglevel','error','-nostdin','-ss',str(start),'-i',str(path),
+         '-t',str(duration),'-map','0:a:0','-vn','-ac','1','-ar','2000','-c:a','pcm_s16le','-f','s16le','-']
+    p=subprocess.run(cmd,capture_output=True,timeout=20,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if p.returncode:return []
+    samples=array.array('h');samples.frombytes(p.stdout[:len(p.stdout)//2*2])
+    if sys.byteorder!='little':samples.byteswap()
+    if not samples:return []
+    count=min(180,len(samples))
+    return [max((abs(x) for x in samples[i*len(samples)//count:(i+1)*len(samples)//count]),default=0)/32768. for i in range(count)]
+
+
+def _editor_track_audio(project,name):
+    item=getattr(project,'_cazy_track_settings',{}).get(name,{})
+    vol=0. if item.get('mute',False) else max(0.,min(2.,float(item.get('volume',1.))))
+    effects={'Bass boost':'bass=g=6','Voice clarity':'highpass=f=120,equalizer=f=2500:t=q:w=1:g=3',
+             'Low-pass':'lowpass=f=3500','Compressor':'acompressor=threshold=0.125:ratio=3:attack=20:release=200'}
+    return vol,effects.get(item.get('effect'),'')
+    
 def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     """Render only PCM audio; never render or modify source video files."""
     ff=str(ffmpeg or quality_engine._creative_ffmpeg())
@@ -1573,6 +1849,8 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     raw=folder/'clip.pcm'
     rate=_PREVIEW_AUDIO_RATE
     cursor=0.0
+    video_gain,video_fx=_editor_track_audio(project,'video')
+    game_gain,game_fx=_editor_track_audio(project,'gameplay')
     with wave.open(str(base),'wb') as out:
         out.setnchannels(2);out.setsampwidth(2);out.setframerate(rate)
         for clip in project.clips:
@@ -1581,11 +1859,12 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
             frames=round((cursor+duration)*rate)-round(cursor*rate)
             cursor+=duration
             if frames<=0:continue
-            vol=max(0.0,float(clip.volume))
+            vol=max(0.0,float(clip.volume))*video_gain*game_gain
+            if getattr(clip,'_cazy_audio_detached',False):vol=0.
             if clip.kind!='video' or not vol or not probe(clip.path).has_audio:
                 _preview_zero_frames(out,frames,cancel)
                 continue
-            filters=_preview_atempo(clip.speed)+f',volume={vol:.9g},apad'
+            filters=','.join(x for x in (_preview_atempo(clip.speed),video_fx,game_fx,f'volume={vol:.9g}','apad') if x)
             _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y',
                 '-ss',f'{float(clip.start):.9f}','-i',str(clip.path),
                 '-map','0:a:0','-vn','-sn','-dn','-af',filters,
@@ -1603,18 +1882,22 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
                     remaining-=len(data)//_PREVIEW_AUDIO_FRAME_BYTES
             if remaining:_preview_zero_frames(out,remaining,cancel)
             raw.unlink(missing_ok=True)
+    detached=getattr(project,'_cazy_detached_audio',[])
+    if detached:
+        base=Path(_mix_editor_music_segments(project,detached,base,folder,cancel,ff,cursor,rate,track='gameplay'))
     segments=getattr(project,'_cazy_music_segments',None)
     if segments is not None:
         return _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate)
     offset=max(0.0,float(project.music_offset))
-    volume=max(0.0,float(project.music_volume))
+    music_gain,music_fx=_editor_track_audio(project,'music')
+    volume=max(0.0,float(project.music_volume))*music_gain
     if not project.music_path or not volume or offset>=cursor:
         return str(base)
     if not Path(project.music_path).is_file():raise FileNotFoundError('Background music file is missing')
     mixed=folder/'preview.wav'
     delay=round(offset*1000)
-    graph=(f'[1:a:0]aresample={rate},aformat=channel_layouts=stereo,'
-           f'volume={volume:.9g},adelay={delay}:all=1[m];'
+    graph=(f'[1:a:0]aresample={rate},aformat=channel_layouts=stereo,'+
+           (music_fx+',' if music_fx else '')+f'volume={volume:.9g},adelay={delay}:all=1[m];'
            '[0:a:0][m]amix=inputs=2:duration=first:normalize=0[out]')
     _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y',
         '-i',str(base),'-stream_loop','-1','-i',str(project.music_path),
@@ -1624,16 +1907,20 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     return str(mixed)
 
 
-def _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate):
+def _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate,track='music'):
+    gain,fx=_editor_track_audio(project,track)
+    if not gain:return str(base)
     active=[m for m in segments if m['volume']>0 and m['position']<cursor and m['duration']>0]
     if not active:return str(base)
     # Mix sequentially to avoid command-line limits with many music cuts.
     current=base
     for i,m in enumerate(active):
-        target=folder/f'music_mix_{i}.wav'
+        target=folder/f'{track}_mix_{i}.wav'
         length=min(m['duration'],cursor-m['position'])
-        filters=[f'atrim=duration={length:.9f}','asetpts=PTS-STARTPTS',
-                 f'aresample={rate}','aformat=channel_layouts=stereo',f"volume={m['volume']:.9g}"]
+        filters=[_preview_atempo(m.get('speed',1.)),f'atrim=duration={length:.9f}','asetpts=PTS-STARTPTS',
+                 f'aresample={rate}','aformat=channel_layouts=stereo']
+        if fx:filters.append(fx)
+        filters.append(f"volume={m['volume']*gain:.9g}")
         fi=min(m['fade_in'],length);fo=min(m['fade_out'],m['duration'])
         if fi>0:filters.append(f'afade=t=in:d={fi:.9f}')
         if fo>0 and length>m['duration']-fo:filters.append(f"afade=t=out:st={m['duration']-fo:.9f}:d={fo:.9f}")
