@@ -54,7 +54,7 @@ class AudioPreviewTests(unittest.TestCase):
             clip=types.SimpleNamespace(kind='image',duration=2.,volume=0.)
             item={'path':str(song),'position':.5,'start':.4,'duration':.5,'volume':.5,'fade_in':.05,'fade_out':.05}
             project=types.SimpleNamespace(clips=[clip],_cazy_music_segments=[item,dict(item,position=1.5,volume=0.)])
-            out=ns['_build_preview_audio'](project,root,threading.Event(),FF)
+            out=ns['_build_preview_audio'](project,root,threading.Event(),FF,lambda _:None)
             with wave.open(out,'rb') as w:
                 self.assertEqual(w.getnframes(),88200)
                 samples=array.array('h',w.readframes(w.getnframes()))
