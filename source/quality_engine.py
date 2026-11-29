@@ -3553,7 +3553,7 @@ def visual_fx_graph(stack,folder):
             # RGB threshold each channel; screen composite softly preserves bright detail.
             extract="lutrgb=r='max(0,(val-150)*2.2)':g='max(0,(val-150)*2.2)':b='max(0,(val-150)*2.2)'"
             f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]'+extract+','+blur+
-               f'[fx{i}glow];[fx{i}base][fx{i}glow]blend=all_mode=screen:all_opacity={a*.8:.4f}')
+               f'[fx{i}glow];[fx{i}glow][fx{i}base]blend=all_mode=screen:all_opacity={a*.8:.4f}')
         elif name=='Cinematic Depth of Field':
             # Fixed center focus, not AI depth or subject segmentation.
             expr=f"min(1,max(0,(sqrt(pow((X-W/2)/(W/2),2)+pow((Y-H/2)/(H/2),2))-0.28)*{a*2.2:.4f}))"
@@ -3565,7 +3565,7 @@ def visual_fx_graph(stack,folder):
             source=Path(item['lut']).resolve()
             if source!=target.resolve():shutil.copyfile(source,target)
             f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]lut3d=file={filename}:interp=tetrahedral'
-               f'[fx{i}lut];[fx{i}base][fx{i}lut]blend=all_mode=normal:all_opacity={a:.4f}')
+               f'[fx{i}lut];[fx{i}lut][fx{i}base]blend=all_mode=normal:all_opacity={a:.4f}')
         else:raise ValueError('Unsupported visual effect')
         stages.append(f)
     return ','.join(stages+['format=yuv420p']) if stages else ''
