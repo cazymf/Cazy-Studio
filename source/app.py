@@ -730,7 +730,9 @@ class Studio(tk.Tk):
     def duplicate_clip(self):
         if self.selected<0:return
         self._snapshot()
-        self.project.clips.insert(self.selected+1,copy.deepcopy(self.project.clips[self.selected]))
+        duplicate=copy.deepcopy(self.project.clips[self.selected])
+        if getattr(duplicate,'_cazy_audio_detached',False):duplicate._cazy_audio_detached=False
+        self.project.clips.insert(self.selected+1,duplicate)
         self.selected+=1;self._refresh_all()
 
     def move_clip(self,direction):
@@ -825,7 +827,7 @@ class Studio(tk.Tk):
         c=canvas
         c.delete('all')
         t0,pps=self._timeline_params()
-        music_end=max((m['position']+m['duration'] for m in self._music_segments()),default=0.)
+        music_end=max((m['position']+m['duration'] for m in self._music_segments()+self._detached_audio()),default=0.)
         w=max(c.winfo_width(),int(t0 + max(self.project.duration,music_end,15)*pps+50))
         rows=self._track_rows()
         (va,vb),(ga,gb),(ma,mb)=rows
@@ -1776,6 +1778,13 @@ def _preview_zero_frames(out,frames,cancel):
         frames-=n
 
 
+def _editor_track_audio(project,name):
+    item=getattr(project,'_cazy_track_settings',{}).get(name,{})
+    vol=0. if item.get('mute',False) else max(0.,min(2.,float(item.get('volume',1.))))
+    effects={'Bass boost':'bass=g=6','Voice clarity':'highpass=f=120,equalizer=f=2500:t=q:w=1:g=3',
+             'Low-pass':'lowpass=f=3500','Compressor':'acompressor=threshold=0.125:ratio=3:attack=20:release=200'}
+    return vol,effects.get(item.get('effect'),'')
+    
 def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     """Render only PCM audio; never render or modify source video files."""
     ff=str(ffmpeg or quality_engine._creative_ffmpeg())
@@ -1785,6 +1794,8 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     raw=folder/'clip.pcm'
     rate=_PREVIEW_AUDIO_RATE
     cursor=0.0
+    video_gain,video_fx=_editor_track_audio(project,'video')
+    game_gain,game_fx=_editor_track_audio(project,'gameplay')
     with wave.open(str(base),'wb') as out:
         out.setnchannels(2);out.setsampwidth(2);out.setframerate(rate)
         for clip in project.clips:
@@ -1793,11 +1804,12 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
             frames=round((cursor+duration)*rate)-round(cursor*rate)
             cursor+=duration
             if frames<=0:continue
-            vol=max(0.0,float(clip.volume))
+            vol=max(0.0,float(clip.volume))*video_gain*game_gain
+            if getattr(clip,'_cazy_audio_detached',False):vol=0.
             if clip.kind!='video' or not vol or not probe(clip.path).has_audio:
                 _preview_zero_frames(out,frames,cancel)
                 continue
-            filters=_preview_atempo(clip.speed)+f',volume={vol:.9g},apad'
+            filters=','.join(x for x in (_preview_atempo(clip.speed),video_fx,game_fx,f'volume={vol:.9g}','apad') if x)
             _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y',
                 '-ss',f'{float(clip.start):.9f}','-i',str(clip.path),
                 '-map','0:a:0','-vn','-sn','-dn','-af',filters,
@@ -1815,18 +1827,22 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
                     remaining-=len(data)//_PREVIEW_AUDIO_FRAME_BYTES
             if remaining:_preview_zero_frames(out,remaining,cancel)
             raw.unlink(missing_ok=True)
+    detached=getattr(project,'_cazy_detached_audio',[])
+    if detached:
+        base=Path(_mix_editor_music_segments(project,detached,base,folder,cancel,ff,cursor,rate,track='gameplay'))
     segments=getattr(project,'_cazy_music_segments',None)
     if segments is not None:
         return _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate)
     offset=max(0.0,float(project.music_offset))
-    volume=max(0.0,float(project.music_volume))
+    music_gain,music_fx=_editor_track_audio(project,'music')
+    volume=max(0.0,float(project.music_volume))*music_gain
     if not project.music_path or not volume or offset>=cursor:
         return str(base)
     if not Path(project.music_path).is_file():raise FileNotFoundError('Background music file is missing')
     mixed=folder/'preview.wav'
     delay=round(offset*1000)
     graph=(f'[1:a:0]aresample={rate},aformat=channel_layouts=stereo,'
-           f'volume={volume:.9g},adelay={delay}:all=1[m];'
+           (music_fx+',' if music_fx else '')+f'volume={volume:.9g},adelay={delay}:all=1[m];'
            '[0:a:0][m]amix=inputs=2:duration=first:normalize=0[out]')
     _preview_ffmpeg([ff,'-hide_banner','-loglevel','error','-nostdin','-y',
         '-i',str(base),'-stream_loop','-1','-i',str(project.music_path),
@@ -1836,16 +1852,20 @@ def _build_preview_audio(project,folder,cancel,ffmpeg=None,probe=None):
     return str(mixed)
 
 
-def _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate):
+def _mix_editor_music_segments(project,segments,base,folder,cancel,ff,cursor,rate,track='music'):
+    gain,fx=_editor_track_audio(project,track)
+    if not gain:return str(base)
     active=[m for m in segments if m['volume']>0 and m['position']<cursor and m['duration']>0]
     if not active:return str(base)
     # Mix sequentially to avoid command-line limits with many music cuts.
     current=base
     for i,m in enumerate(active):
-        target=folder/f'music_mix_{i}.wav'
+        target=folder/f'{track}_mix_{i}.wav'
         length=min(m['duration'],cursor-m['position'])
-        filters=[f'atrim=duration={length:.9f}','asetpts=PTS-STARTPTS',
-                 f'aresample={rate}','aformat=channel_layouts=stereo',f"volume={m['volume']:.9g}"]
+        filters=[_preview_atempo(m.get('speed',1.)),f'atrim=duration={length:.9f}','asetpts=PTS-STARTPTS',
+                 f'aresample={rate}','aformat=channel_layouts=stereo']
+        if fx:filters.append(fx)
+        filters.append(f"volume={m['volume']*gain:.9g}")
         fi=min(m['fade_in'],length);fo=min(m['fade_out'],m['duration'])
         if fi>0:filters.append(f'afade=t=in:d={fi:.9f}')
         if fo>0 and length>m['duration']-fo:filters.append(f"afade=t=out:st={m['duration']-fo:.9f}:d={fo:.9f}")
