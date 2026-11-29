@@ -3605,3 +3605,46 @@ def visual_fx_preview(ff,path,source_time,stack,width,height):
                               input=first.stdout,capture_output=True,timeout=45,cwd=folder,creationflags=flags)
         if second.returncode or not second.stdout:raise RuntimeError(second.stderr.decode('utf-8','replace')[-800:] or 'No enhanced preview')
         return first.stdout,second.stdout
+
+
+# ---- Visual FX profiles: curated looks, not every effect at maximum ----
+VISUAL_FX_PROFILES={
+    'Off / Original': ('No visual processing.', []),
+    'Fast / Clean': ('Light cleanup and detail; fewer filters for faster rendering.', [
+        ('Debanding',15,{}),('Vibrance',15,{}),('Contrast Adaptive Sharpening',20,{})]),
+    'Balanced / Recommended': ('Clean Genshin detail, natural colors and controlled glow.', [
+        ('Debanding',25,{}),('Clarity & Texture Enhancement',20,{}),
+        ('Highlights & Shadows',30,{'shadows':20,'highlights':-15}),('Vibrance',25,{}),
+        ('Advanced Bloom',35,{}),('Anamorphic Glow',15,{}),
+        ('Contrast Adaptive Sharpening',25,{}),('Cinematic Vignette',10,{})]),
+    'Maximum / Ultra Detail': ('Stronger texture definition and highlight cleanup without heavy lens effects.', [
+        ('Debanding',40,{}),('Clarity & Texture Enhancement',40,{}),
+        ('Highlights & Shadows',50,{'shadows':25,'highlights':-25}),
+        ('Vibrance',35,{}),('Advanced Bloom',25,{}),
+        ('Contrast Adaptive Sharpening',45,{})]),
+    'Cinematic / Soft Glow': ('Softer film-inspired lighting, restrained detail, gentle cool grading.', [
+        ('Debanding',25,{}),('Highlights & Shadows',45,{'shadows':15,'highlights':-30}),
+        ('RGB Color Curves',40,{'red':-8,'green':0,'blue':12}),
+        ('Vibrance',15,{}),('Advanced Bloom',45,{}),('Anamorphic Glow',25,{}),
+        ('Cinematic Vignette',20,{}),('Film Grain',8,{})]),
+    'Anime / Vibrant': ('Bright, crisp colors and clean outlines for stylized gameplay.', [
+        ('Debanding',30,{}),('Clarity & Texture Enhancement',25,{}),
+        ('Highlights & Shadows',35,{'shadows':10,'highlights':-20}),
+        ('Vibrance',50,{}),('Advanced Bloom',30,{}),('Contrast Adaptive Sharpening',35,{})]),
+    'Combat / Elemental Glow': ('Emphasizes elemental bursts and bright effects with restrained RGB separation.', [
+        ('Debanding',25,{}),('Clarity & Texture Enhancement',20,{}),
+        ('Highlights & Shadows',40,{'shadows':10,'highlights':-20}),
+        ('Vibrance',40,{}),('Advanced Bloom',55,{}),('Anamorphic Glow',35,{}),
+        ('Contrast Adaptive Sharpening',25,{}),('Chromatic Aberration',12,{})]),
+    'TikTok / Compression Friendly': ('Moderate color and sharpness, no added grain or heavy glow.', [
+        ('Debanding',30,{}),('Clarity & Texture Enhancement',15,{}),
+        ('Highlights & Shadows',30,{'shadows':15,'highlights':-15}),
+        ('Vibrance',22,{}),('Contrast Adaptive Sharpening',20,{})]),
+}
+
+def visual_fx_profile(name):
+    """Return an independent, validated stack so edits cannot alter built-in presets."""
+    if name not in VISUAL_FX_PROFILES:raise ValueError('Unknown Visual FX profile')
+    _,effects=VISUAL_FX_PROFILES[name]
+    return visual_fx_validate([dict(name=effect,amount=amount,enabled=True,**params)
+                               for effect,amount,params in effects])
