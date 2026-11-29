@@ -43,6 +43,9 @@ jobs:
           root = Path('release')
           previous = root / 'base/Cazy_Studio_v0_4_11_Update.zip'
           archive = root / 'out/Cazy_Studio_v0_4_12_Update.zip'
+          assert update_core.APP_VERSION == '0.4.12'
+          assert update_core.release_update_info({'tag_name':'v0.4.11'}) is None
+          assert update_core.release_update_info({'tag_name':'v0.4.12'}) is None
           manifest = update_core.build_update_zip(root / 'stage', archive, '0.4.12')
           approved = {'app.py','quality_engine.py','quality_ui.py','update_core.py','version.py'}
           assert set(manifest['files']) == approved
