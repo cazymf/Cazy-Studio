@@ -41,6 +41,35 @@ class VisualFX(unittest.TestCase):
                 p=subprocess.run([FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=s=160x96:r=5:d=0.4','-vf',graph,'-f','null','-'],
                                  cwd=d,capture_output=True,timeout=45)
                 self.assertEqual(p.returncode,0,name+': '+p.stderr.decode(errors='replace'))
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_glow_preserves_base_brightness(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ('Advanced Bloom','Anamorphic Glow'):
+                for amount in (15,25,55,100):
+                    graph=ns['visual_fx_graph']([{'name':name,'amount':amount}],d)
+                    for value in (32,64,128,200):
+                        p=subprocess.run([FF,'-hide_banner','-loglevel','error','-filter_threads','1',
+                            '-f','rawvideo','-pixel_format','rgb24','-video_size','64x64','-i','-',
+                            '-vf',graph+',format=rgb24','-frames:v','1','-f','rawvideo','-'],
+                            input=bytes([value])*64*64*3,capture_output=True,timeout=20,cwd=d)
+                        self.assertEqual(p.returncode,0,p.stderr.decode(errors='replace'))
+                        self.assertEqual(len(p.stdout),64*64*3)
+                        average=sum(p.stdout)/len(p.stdout)
+                        self.assertGreaterEqual(average,value-3,(name,amount,value,average))
+                        if value<=128:self.assertLessEqual(average,value+3)
+                        else:self.assertGreater(average,value)
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_profiles_do_not_crush_midtone(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ns['VISUAL_FX_PROFILES']:
+                graph=ns['visual_fx_graph'](ns['visual_fx_profile'](name),d)
+                if not graph:continue
+                p=subprocess.run([FF,'-hide_banner','-loglevel','error','-filter_threads','1',
+                    '-f','rawvideo','-pixel_format','rgb24','-video_size','64x64','-i','-',
+                    '-vf',graph+',format=rgb24','-frames:v','1','-f','rawvideo','-'],
+                    input=bytes([128])*64*64*3,capture_output=True,timeout=20,cwd=d)
+                self.assertEqual(p.returncode,0,p.stderr.decode(errors='replace'))
+                self.assertGreater(sum(p.stdout)/len(p.stdout),100,name)
     def test_validation(self):
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'invalid'}])
         with self.assertRaises(ValueError):ns['visual_fx_validate']([{'name':'Vibrance','amount':float('nan')}])
