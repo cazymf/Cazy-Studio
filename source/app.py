@@ -418,11 +418,19 @@ class Studio(tk.Tk):
         import io
         win=tk.Toplevel(self);self._visual_fx_window=win
         win.title('Cazy Visual FX Engine • Video Track');win.configure(bg=BG)
-        win.geometry('1040x720');win.minsize(820,580);win.transient(self)
+        win.geometry('1100x820');win.minsize(850,680);win.transient(self)
         stack=copy.deepcopy(getattr(self.project,'_cazy_visual_fx',[]))
         left=tk.Frame(win,bg=CARD);left.pack(side='left',fill='y',padx=10,pady=10)
         right=tk.Frame(win,bg=CARD);right.pack(side='left',fill='both',expand=True,padx=(0,10),pady=10)
         self._label(left,'EFFECT STACK • VIDEO TRACK',11,ACCENT2,True).pack(anchor='w',padx=10,pady=8)
+        profiles=list(quality_engine.VISUAL_FX_PROFILES)
+        preset=tk.StringVar(value='Custom' if stack else 'Off / Original')
+        preset_desc=tk.StringVar(value='Current project effects.' if stack else quality_engine.VISUAL_FX_PROFILES['Off / Original'][0])
+        self._label(left,'QUICK PROFILES',10,ACCENT2,True).pack(anchor='w',padx=10,pady=(2,4))
+        preset_box=ttk.Combobox(left,textvariable=preset,values=profiles+['Custom'],state='readonly',width=32)
+        preset_box.pack(fill='x',padx=10)
+        tk.Label(left,textvariable=preset_desc,bg=CARD,fg=MUTED,wraplength=300,justify='left',anchor='w').pack(fill='x',padx=10,pady=4)
+        self._label(left,'ADD INDIVIDUAL EFFECT',9,MUTED).pack(anchor='w',padx=10,pady=(6,2))
         choice=tk.StringVar(value=quality_engine.VISUAL_FX_NAMES[0])
         ttk.Combobox(left,textvariable=choice,values=quality_engine.VISUAL_FX_NAMES,state='readonly',width=32).pack(fill='x',padx=10)
         listing=tk.Listbox(left,bg=CARD2,fg=TEXT,selectbackground=ACCENT,selectforeground=BG,
@@ -488,6 +496,16 @@ class Studio(tk.Tk):
             if selected is not None and 0<=selected<len(stack):
                 listing.selection_set(selected);state['selected']=selected
             else:state['selected']=-1
+        def mark_custom():
+            preset.set('Custom');preset_desc.set('Modified effect stack. Saved with your project.')
+        def load_profile(event=None):
+            name=preset.get()
+            if name=='Custom':
+                preset_desc.set('Current custom effect stack.');return
+            stack[:]=quality_engine.visual_fx_profile(name)
+            preset_desc.set(quality_engine.VISUAL_FX_PROFILES[name][0])
+            refresh_list(0 if stack else None);show_props();schedule()
+        preset_box.bind('<<ComboboxSelected>>',load_profile)
         def selected():
             i=state['selected'];return stack[i] if 0<=i<len(stack) else None
         def show_props():
@@ -496,14 +514,15 @@ class Studio(tk.Tk):
             if item is None:return
             enabled=tk.BooleanVar(value=item.get('enabled',True))
             def toggle():
-                item['enabled']=enabled.get();refresh_list(state['selected']);schedule()
+                item['enabled']=enabled.get();mark_custom();refresh_list(state['selected']);schedule()
             tk.Checkbutton(props,text='Enabled',variable=enabled,command=toggle,bg=CARD,fg=TEXT,
                            selectcolor=CARD2,activebackground=CARD).pack(anchor='w')
             def slider(key,label,lo,hi,default):
                 self._label(props,label,9,MUTED).pack(anchor='w')
                 value=tk.DoubleVar(value=item.get(key,default))
                 def change(raw):
-                    item[key]=float(raw)
+                    if item.get(key,default)==float(raw):return
+                    item[key]=float(raw);mark_custom()
                     if key=='amount':refresh_list(state['selected'])
                     schedule()
                 tk.Scale(props,from_=lo,to=hi,resolution=1,orient='horizontal',variable=value,
@@ -516,7 +535,7 @@ class Studio(tk.Tk):
             if item['name']=='3D LUT Import (.cube)':
                 def browse():
                     p=filedialog.askopenfilename(parent=win,filetypes=[('3D LUT','*.cube')])
-                    if p:item['lut']=p;show_props();schedule()
+                    if p:item['lut']=p;mark_custom();show_props();schedule()
                 self._button(props,'Choose .cube LUT',browse,small=True).pack(fill='x')
                 self._label(props,Path(item.get('lut','')).name or 'No LUT selected',8,MUTED).pack(anchor='w')
             if item['name']=='Cinematic Depth of Field':
@@ -532,14 +551,14 @@ class Studio(tk.Tk):
                 p=filedialog.askopenfilename(parent=win,filetypes=[('3D LUT','*.cube')])
                 if not p:return
                 item['lut']=p
-            stack.append(item);refresh_list(len(stack)-1);show_props();schedule()
+            stack.append(item);mark_custom();refresh_list(len(stack)-1);show_props();schedule()
         def remove():
             i=state['selected']
-            if 0<=i<len(stack):stack.pop(i);refresh_list(min(i,len(stack)-1));show_props();schedule()
+            if 0<=i<len(stack):stack.pop(i);mark_custom();refresh_list(min(i,len(stack)-1));show_props();schedule()
         def move(delta):
             i=state['selected'];j=i+delta
             if 0<=i<len(stack) and 0<=j<len(stack):
-                stack[i],stack[j]=stack[j],stack[i];refresh_list(j);show_props();schedule()
+                stack[i],stack[j]=stack[j],stack[i];mark_custom();refresh_list(j);show_props();schedule()
         buttons=tk.Frame(left,bg=CARD);buttons.pack(fill='x',padx=10)
         for title,callback in [('Add',add),('Remove',remove),('↑',lambda:move(-1)),('↓',lambda:move(1))]:
             self._button(buttons,title,callback,small=True).pack(side='left',padx=2)
@@ -559,6 +578,9 @@ class Studio(tk.Tk):
         self._button(left,'APPLY FX TO VIDEO TRACK',apply,True).pack(side='bottom',fill='x',padx=10,pady=10)
         self._button(left,'Cancel',close,small=True).pack(side='bottom',fill='x',padx=10)
         win.protocol('WM_DELETE_WINDOW',close)
+        for name in profiles:
+            if stack==quality_engine.visual_fx_profile(name):
+                preset.set(name);preset_desc.set(quality_engine.VISUAL_FX_PROFILES[name][0]);break
         refresh_list(0 if stack else None);show_props();schedule();poll()
 
     def _bind_keys(self):
