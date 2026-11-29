@@ -47,6 +47,8 @@ class QualitySettings:
     motion_blur: int = 0  # 0..3
     motion_blur_mode: str = 'Temporal mix'
     fluid_shutter: int = 180
+    fluid_gpu_quality: str = 'Balanced'
+    fluid_scene_guard: str = 'On'
     restoration_model: str = 'Off'
     restoration_repo: str = ''
     restoration_weights: str = ''
@@ -74,8 +76,12 @@ class QualitySettings:
         if not 0 <= self.sharpen <= 100: raise ValueError('Sharpen out of range')
         if self.restoration_model not in ('Off', 'RealBasicVSR', 'EGVSR'):
             raise ValueError('Unknown restoration model')
-        if self.motion_blur_mode not in ('Temporal mix', 'Adaptive temporal smoothing', 'Cazy Fluid Motion', 'Cazy Fluid Motion / Optical Flow'):
+        if self.motion_blur_mode not in ('Temporal mix', 'Adaptive temporal smoothing', 'Cazy Fluid Motion', 'Cazy Fluid Motion / Optical Flow', 'Cazy Fluid Motion / RIFE GPU'):
             raise ValueError('Unknown motion blur mode')
+        if self.fluid_gpu_quality not in ('Fast','Balanced','Maximum'):
+            raise ValueError('Unknown Fluid Motion quality')
+        if self.fluid_scene_guard not in ('On','Off'):
+            raise ValueError('Unknown scene guard setting')
         if self.fluid_shutter not in (90,180,270,360):
             raise ValueError('Invalid virtual shutter angle')
         if not 0 <= self.motion_blur <= 3: raise ValueError('Motion blur out of range')
@@ -207,6 +213,20 @@ def _encode_options(opts: QualitySettings, software: bool=False) -> list[str]:
              'AV1 / NVIDIA NVENC':'av1_nvenc'}[opts.encoder]
     return ['-c:v',codec,'-preset','p6', '-rc','vbr','-cq',
             str({'Maximum':16,'High':18,'Balanced':22}[opts.quality]), '-b:v','0']
+
+
+def fluid_gpu_sampling(source_fps,target_fps,quality):
+    """Return extraction and RIFE frame rates; never label duplicates as AI."""
+    source=float(source_fps);target=float(target_fps)
+    if not math.isfinite(source) or not math.isfinite(target) or source<=0 or target<=0:
+        raise ValueError('Invalid source or output FPS')
+    if quality not in ('Fast','Balanced','Maximum'):
+        raise ValueError('Unknown GPU quality')
+    cap={'Fast':60.,'Balanced':120.,'Maximum':240.}[quality]
+    extraction=min(source,max(cap,target/2))
+    if extraction*2<target-.1:
+        raise ValueError('GPU Fluid Motion requires a lower output FPS or a higher-FPS source.')
+    return extraction,extraction*2
 
 
 def fluid_motion_filters(source_fps, target_fps, shutter, vectors=False):
@@ -513,7 +533,8 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     """
     addons=local_addons(root)
     up=opts.upscale!='Lanczos'
-    rife=opts.frame_method=='RIFE AI' and fps > info.fps + .5
+    gpu_fluid=opts.motion_blur_mode.endswith('RIFE GPU')
+    rife=(opts.frame_method=='RIFE AI' and fps > info.fps + .5) or gpu_fluid
     if up and not addons['Real-ESRGAN']:
         raise RuntimeError('Real-ESRGAN binary or models missing. Click AI Addons Setup to repair the installation.')
     if rife and not addons['RIFE']:
@@ -527,12 +548,21 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     requires_new_frames=opts.frame_method=='Optical Flow' and fps > source_fps + .4
     # If actual interpolation is requested, preserve source temporal samples.
     processing_fps=(ai_processing_fps(info,opts,fps) if up and not rife and not requires_new_frames else source_fps)
+    rife_fps=fps
+    if gpu_fluid:
+        processing_fps,rife_fps=fluid_gpu_sampling(source_fps,fps,opts.fluid_gpu_quality)
     if up:
         vf,ai_w,ai_h=ai_preprocess_filters(info,opts,w,h,processing_fps)
         if status:
             status(f'Fast AI: crop first → {ai_w}×{ai_h} input, 2× AI → {w}×{h} output. Processing {processing_fps:g} real FPS (final {fps} FPS).')
     else:
         vf=[f'fps={processing_fps:.8f}']
+        if gpu_fluid and opts.fluid_gpu_quality!='Maximum':
+            # Reduce the inference pixel budget before the model, keeping aspect ratio.
+            cap=720 if opts.fluid_gpu_quality=='Fast' else 1080
+            if min(info.width,info.height)>cap:
+                if info.width>=info.height:vf.append(f'scale=-2:{cap}:flags=lanczos')
+                else:vf.append(f'scale={cap}:-2:flags=lanczos')
     _run([ff,'-hide_banner','-loglevel','error','-y','-ss',f'{opts.start:.5f}',
           '-t',f'{dur:.5f}','-i',path,'-vf',','.join(vf),
           '-start_number','0',str(frames_dir/'%08d.png')],None,cancel,
@@ -543,11 +573,11 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
     active=frames_dir
     produced_fps=processing_fps
     if rife:
-        if status:status(f'RIFE interpolating {count} frames to {fps} FPS…')
+        if status:status(f'RIFE interpolating {count} frames to {rife_fps:g} FPS…')
         newdir=Path(tmp)/'rife_output';newdir.mkdir()
         exe=Path(addons['RIFE'])
         command,target_count,model_description=_rife_interpolation_command(
-            exe,active,newdir,count,source_fps,fps)
+            exe,active,newdir,count,processing_fps,rife_fps)
         if status:
             status(f'RIFE model: {model_description}; generating {target_count} frames')
         _run(command,status,cancel,cwd=str(exe.parent),progress_dir=newdir,
@@ -556,7 +586,7 @@ def _run_ai_sequence(path, info, opts, w, h, fps, dur, tmp, root, status, cancel
         newcount=sum(1 for _ in newdir.glob('*.png'))
         if newcount<target_count-2:raise RuntimeError('RIFE produced too few output frames')
         active=newdir
-        produced_fps=fps
+        produced_fps=rife_fps
         if status:status('RIFE complete; cleaning intermediate images…')
         shutil.rmtree(frames_dir)
     if up:
@@ -802,8 +832,12 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
     if opts.motion_blur_mode.startswith('Cazy Fluid Motion'):
         if opts.upscale!='Lanczos' or opts.frame_method!='Native / Duplicate':
             raise ValueError('Fluid Motion requires Lanczos and Native / Duplicate to preserve native samples; use its own Optical Flow mode if desired.')
-        fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow'))
-        if status:status('Cazy Fluid Motion: virtual exposure before FPS reduction')
+        if opts.motion_blur_mode.endswith('RIFE GPU'):
+            fluid_gpu_sampling(info.fps,fps,opts.fluid_gpu_quality)
+            if status:status('GPU Fluid Motion: RIFE Vulkan temporal sampling before exposure blending')
+        else:
+            fluid_motion_filters(info.fps,fps,opts.fluid_shutter,opts.motion_blur_mode.endswith('Optical Flow'))
+            if status:status('Cazy Fluid Motion: virtual exposure before FPS reduction')
     dur=_start_duration(info,opts,sample)
     output=os.path.abspath(output)
     Path(output).parent.mkdir(parents=True,exist_ok=True)
@@ -818,7 +852,7 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
         encoder_note="CPU x264 selected in the saved preset"
     root=root or str(Path(__file__).resolve().parent)
     upscale=opts.upscale!='Lanczos'
-    use_rife=(opts.frame_method=='RIFE AI' and fps>info.fps+.5)
+    use_rife=(opts.frame_method=='RIFE AI' and fps>info.fps+.5) or opts.motion_blur_mode.endswith('RIFE GPU')
     if opts.frame_method=='Optical Flow' and fps>info.fps+.5 and status:
         status(f'Actual setting: CPU Optical Flow interpolation '
                f'{info.fps:g} → {fps} FPS; choose RIFE AI in Quality Lab '
@@ -847,6 +881,8 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
     if progress:report(next(iter(stages)),0)
     with tempfile.TemporaryDirectory(prefix='cazy_quality_', dir=opts.scratch_dir or None) as td:
         ai_seq=_run_ai_sequence(path,info,opts,w,h,fps,dur,td,root,status,cancel,report)
+        if opts.motion_blur_mode.endswith('RIFE GPU') and not ai_seq:
+            raise RuntimeError('GPU Fluid Motion did not produce an interpolated sequence.')
         for software in ((False,True) if use_hardware else (True,)):
             if status:
                 detail=('NVIDIA NVENC' if not software else
