@@ -16,7 +16,7 @@ import engine
 BG='#0b101c';CARD='#141d2d';CARD2='#1c273a';TEXT='#edf3ff';MUTED='#92a4bd';ACCENT='#9b7cff';ACCENT2='#5abacb';GREEN='#50d2a3'
 
 class QualityLab(tk.Toplevel):
-    def __init__(self, master, suggested_path=None, timeline_clip=None, selected_preset=None):
+    def __init__(self, master, suggested_path=None, timeline_clip=None, selected_preset=None, editor_fx_provider=None):
         super().__init__(master)
         self.title(f'Cazy Studio • Quality Lab v{APP_VERSION}')
         self.geometry('1100x880')
@@ -26,6 +26,8 @@ class QualityLab(tk.Toplevel):
         self.info=None
         self.timeline_clip=copy.deepcopy(timeline_clip) if timeline_clip is not None else None
         self.use_timeline_trim=tk.BooleanVar(value=bool(timeline_clip))
+        self.editor_fx_provider=editor_fx_provider
+        self.include_editor_fx=tk.BooleanVar(value=editor_fx_provider is not None)
         self.options=quality.QualitySettings()
         self.busy=False
         self.cancel=threading.Event()
@@ -53,6 +55,7 @@ class QualityLab(tk.Toplevel):
         self._suspend_autosave=False
         self._poll_after=self.after(100,self._poll)
         self.protocol('WM_DELETE_WINDOW',self._close)
+        self.bind('<FocusIn>',self.refresh_editor_fx,add='+')
         if suggested_path and Path(suggested_path).is_file():
             self.load_path(str(suggested_path))
         if selected_preset and selected_preset != 'Use last-used settings':
@@ -110,6 +113,11 @@ class QualityLab(tk.Toplevel):
         self.trim_toggle.pack(fill='x',pady=(8,0))
         self.trim_description=self.label(source,'',GREEN,9)
         self.trim_description.pack(fill='x',pady=(2,0))
+        self.editor_fx_toggle=tk.Checkbutton(source,text='Include Editor Video FX',variable=self.include_editor_fx,
+            command=self.refresh_editor_fx,bg=CARD,fg=GREEN,selectcolor=CARD2,activebackground=CARD,
+            activeforeground=GREEN,highlightthickness=0,anchor='w')
+        self.editor_fx_toggle.pack(fill='x',pady=(2,0))
+        self.refresh_editor_fx()
         body=tk.Frame(self,bg=BG)
         body.pack(fill='both',expand=True,padx=19)
         body.grid_columnconfigure(0,weight=2)
@@ -272,6 +280,7 @@ class QualityLab(tk.Toplevel):
                 f'Encoder requested: {opts.encoder}',
                 f'Render start: {opts.start:.2f}s',
                 f'Render duration: {opts.duration:.2f}s' if opts.duration else 'Render duration: remaining source',
+                f'Editor Visual FX included: {sum(x["enabled"] and x["amount"]>0 for x in self._editor_fx_stack())}',
                 'Metadata and requested settings only; actual GPU use and perceptual quality require a rendered test.'
             ]
             if fps > source_fps and opts.frame_method == 'Native / Duplicate':
@@ -284,6 +293,25 @@ class QualityLab(tk.Toplevel):
             from tkinter import messagebox
             messagebox.showerror('Video quality inspector', str(exc), parent=self)
 
+    def set_editor_fx_provider(self,provider):
+        self.editor_fx_provider=provider
+        self.include_editor_fx.set(provider is not None)
+        self.refresh_editor_fx()
+
+    def _editor_fx_stack(self):
+        if self.editor_fx_provider is None or not self.include_editor_fx.get():return []
+        return quality.visual_fx_validate(copy.deepcopy(self.editor_fx_provider()))
+
+    def refresh_editor_fx(self,event=None):
+        if not hasattr(self,'editor_fx_toggle'):return
+        try:
+            stack=self.editor_fx_provider() if self.editor_fx_provider is not None else []
+            count=sum(bool(x.get('enabled',True)) and float(x.get('amount',50))>0 for x in stack)
+            self.editor_fx_toggle.configure(text=f'Include Editor Video FX ({count} active)',state='normal' if self.editor_fx_provider is not None else 'disabled')
+        except Exception:
+            self.editor_fx_toggle.configure(text='Include Editor Video FX (check settings)')
+        if hasattr(self,'recipe'):self._show_recipe()
+
     def choose_scratch(self):
         folder=filedialog.askdirectory(parent=self,title='Choose AI scratch folder on a drive with free space')
         if folder:self.vars['scratch_dir'].set(folder)
@@ -293,6 +321,8 @@ class QualityLab(tk.Toplevel):
         if path:
             self.timeline_clip=None
             self.use_timeline_trim.set(False)
+            self.include_editor_fx.set(False)
+            self.refresh_editor_fx()
             self.load_path(path)
 
     def load_path(self,path):
@@ -517,6 +547,8 @@ class QualityLab(tk.Toplevel):
                 if opts.motion_blur_mode.endswith('RIFE GPU'):
                     a,b=quality.fluid_gpu_sampling(self.info.fps,fps,opts.fluid_gpu_quality) if self.info else (0,0)
                     desc += f'\nRIFE Vulkan: {a:g} → {b:g} → {fps if self.info else 0:g} FPS ({opts.fluid_gpu_quality})'
+            if self.editor_fx_provider is not None:
+                desc += '\nEditor Video FX: '+('Included' if self.include_editor_fx.get() else 'Bypassed')
             self.recipe.configure(text=desc)
             addons=quality.local_addons(Path(__file__).resolve().parent)
             self.addons_label.configure(text='RIFE: '+('Installed' if addons['RIFE'] else 'Not installed')+'  •  Real-ESRGAN: '+('Installed' if addons['Real-ESRGAN'] else 'Not installed'))
@@ -545,13 +577,13 @@ class QualityLab(tk.Toplevel):
 
     def compare(self):
         if not self.path or self.busy:return
-        try:opts=self._collect()
+        try:opts=self._collect();fx_stack=self._editor_fx_stack()
         except Exception as exc:messagebox.showerror('Settings',str(exc),parent=self);return
         self.busy=True;self.status.set('Rendering original vs enhanced comparison frame…')
         t=opts.start+min(1.0,opts.duration/2 if opts.duration else 1.0)
         def work():
             try:
-                a,b=quality.compare_images(self.path,t,opts,self.cache_dir.name)
+                a,b=quality.compare_images(self.path,t,opts,self.cache_dir.name,visual_fx_stack=fx_stack)
                 self.jobs.put(('compare',a,b))
             except Exception as exc:self.jobs.put(('error',str(exc)))
         threading.Thread(target=work,daemon=True).start()
@@ -619,12 +651,13 @@ class QualityLab(tk.Toplevel):
 
     def export(self,sample=False):
         if not self.path or self.busy:return
-        try:opts=self._collect()
+        try:opts=self._collect();fx_stack=self._editor_fx_stack()
         except Exception as exc:messagebox.showerror('Settings',str(exc),parent=self);return
         suggested=Path(self.path).stem+('_test_3s' if sample else '_CazyQuality')+'.mp4'
         target=filedialog.asksaveasfilename(parent=self,title='Export enhanced MP4',initialfile=suggested,defaultextension='.mp4',filetypes=[('MP4 video','*.mp4')])
         if not target:return
         self._save_last_used()
+        source_path=str(self.path)
         self.busy=True;self.cancel.clear();self.status.set('Preparing enhancement pipeline…')
         self.progress_bar['value']=0
         self.progress_title.set('0%  •  Preparing')
@@ -635,10 +668,11 @@ class QualityLab(tk.Toplevel):
         self.render_popup_cancel.configure(state='normal')
         def work():
             try:
-                result=quality.render_quality(self.path,target,opts,
+                result=quality.render_quality(source_path,target,opts,
                               lambda s:self.jobs.put(('status',s)),self.cancel,sample,
                               root=str(Path(__file__).resolve().parent),
-                              progress=lambda pct,stage,done,total:self.jobs.put(('render_progress',pct,stage,done,total)))
+                              progress=lambda pct,stage,done,total:self.jobs.put(('render_progress',pct,stage,done,total)),
+                              visual_fx_stack=fx_stack)
                 self.jobs.put(('export',result))
             except Exception as exc:self.jobs.put(('error',str(exc)))
         threading.Thread(target=work,daemon=True).start()

@@ -859,15 +859,19 @@ def _select_nvenc_ffmpeg(default_ffmpeg, encoder, status=None, cancel=None):
 
 def render_quality(path: str, output: str, opts: QualitySettings, status: Callable[[str],None]|None=None,
                    cancel=None, sample=False, root: str|None=None,
-                   progress: Callable[[float,str,int|None,int|None],None]|None=None) -> str:
+                   progress: Callable[[float,str,int|None,int|None],None]|None=None, visual_fx_stack=None) -> str:
     """Enhance a video to MP4, optionally through local RIFE or ESRGAN addons.
 
     NVENC is attempted if selected; on systems with only an ffmpeg build that
     advertises NVENC but no GPU, the encoder is retried with x264.
     """
     opts.validate()
+    fx_stack=visual_fx_validate(visual_fx_stack or [])
+    path=os.path.abspath(path)
+    if os.path.normcase(path)==os.path.normcase(os.path.abspath(output)):
+        raise ValueError('Choose an output different from the source video.')
     if opts.restoration_model != 'Off':
-        return render_restored_quality(path, output, opts, status, cancel, sample, root, progress)
+        return render_restored_quality(path, output, opts, status, cancel, sample, root, progress, visual_fx_stack=fx_stack)
     info=engine.probe(path)
     if info.kind!='video':raise ValueError('Quality Lab accepts video footage only')
     w,h,fps=output_specs(info,opts)
@@ -922,6 +926,8 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
             progress(pct,stage_labels.get(stage,stage)+speed_meter.describe(stage,done,total),done,total)
     if progress:report(next(iter(stages)),0)
     with tempfile.TemporaryDirectory(prefix='cazy_quality_', dir=opts.scratch_dir or None) as td:
+        fx_graph=visual_fx_graph(fx_stack,td)
+        if fx_graph and status:status('Applying Editor Visual FX in final encoding pass')
         scene_cuts=[]
         if opts.motion_blur_mode.startswith('Cazy Fluid Motion') and opts.fluid_scene_guard=='On':
             if status:status('Detecting hard scene changes for exposure protection…')
@@ -959,6 +965,10 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
             else:
                 cmd+=['-ss',f'{opts.start:.5f}','-t',f'{dur:.5f}','-i',path]
                 vf=_filter_chain(info,opts,scene_cuts=scene_cuts)
+            if fx_graph:
+                vf.append(fx_graph)
+                stage_labels['encode']+=' + Visual FX'
+                if status:status(stage_labels['encode'])
             cmd+=['-vf',','.join(vf),'-map','0:v:0', '-map',('1:a:0?' if ai_seq else '0:a:0?'),
                   '-r',str(fps),'-fps_mode','cfr',
                   *_encode_options(opts,software)]
@@ -966,7 +976,7 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
             cmd+=['-pix_fmt','yuv420p','-c:a','aac','-b:a','320k','-ac','2','-ar','48000',
                   '-movflags','+faststart','-t',f'{dur:.5f}',output]
             try:
-                _run(cmd,None,cancel,
+                _run(cmd,None,cancel,cwd=td if fx_graph else None,
                      on_progress=lambda f,d,t:report('encode',f,d,t),
                      ffmpeg_duration=dur,ffmpeg_fps=fps)
                 if not Path(output).is_file() or Path(output).stat().st_size<1000:
@@ -985,7 +995,7 @@ def render_quality(path: str, output: str, opts: QualitySettings, status: Callab
     raise RuntimeError('All encoder attempts failed')
 
 
-def compare_images(path:str, timestamp:float,opts:QualitySettings, folder:str) -> tuple[str,str]:
+def compare_images(path:str, timestamp:float,opts:QualitySettings, folder:str, visual_fx_stack=None) -> tuple[str,str]:
     """Extract A/B stills. The enhanced still uses exact FFmpeg spatial filters,
     excluding temporal-only RIFE/interpolation and neural addons. A/B isn't
     presented as neural-processed if those addons are selected.
@@ -994,7 +1004,8 @@ def compare_images(path:str, timestamp:float,opts:QualitySettings, folder:str) -
     info=engine.probe(path)
     if info.kind!='video':raise ValueError('Choose a video')
     timestamp=min(max(0,timestamp),max(0,info.duration-.04))
-    root=Path(folder);root.mkdir(parents=True,exist_ok=True)
+    root=Path(folder).resolve();root.mkdir(parents=True,exist_ok=True)
+    path=os.path.abspath(path)
     ff=engine.get_ffmpeg()
     a=str(root/'original.png');b=str(root/'enhanced.png')
     base=[ff,'-hide_banner','-loglevel','error','-y','-ss',f'{timestamp:.5f}','-i',path,
@@ -1007,9 +1018,12 @@ def compare_images(path:str, timestamp:float,opts:QualitySettings, folder:str) -
     base_filters=_filter_chain(info,before,only_image=True)+['scale=960:-2:flags=lanczos']
     subprocess.run(base+['-vf',','.join(base_filters),a],check=True,capture_output=True,
                    creationflags=_cazy_subprocess_flags())
-    filters=_filter_chain(info,opts,only_image=True)+['scale=960:-2:flags=lanczos']
+    filters=_filter_chain(info,opts,only_image=True)
+    fx_graph=visual_fx_graph(visual_fx_stack or [],root)
+    if fx_graph:filters.append(fx_graph)
+    filters.append('scale=960:-2:flags=lanczos')
     subprocess.run(base+['-vf',','.join(filters),b],check=True,capture_output=True,
-                   creationflags=_cazy_subprocess_flags())
+                   cwd=str(root) if fx_graph else None,creationflags=_cazy_subprocess_flags())
     return a,b
 
 
@@ -3411,7 +3425,7 @@ def creative_bug_report_path(destination,title='Cazy Studio Test Notes'):
 
 
 def render_restored_quality(path, output, opts, status=None, cancel=None,
-                            sample=False, root=None, progress=None):
+                            sample=False, root=None, progress=None, visual_fx_stack=None):
     """Explicit external temporal inference, then the existing Quality Lab export."""
     config = creative_vsr_preflight(opts.restoration_model, opts.restoration_repo,
                                     opts.restoration_weights, opts.restoration_python)
@@ -3475,7 +3489,7 @@ def render_restored_quality(path, output, opts, status=None, cancel=None,
             pass
         render_quality(str(joined),str(final),effective,status,cancel,False,root,
                        (lambda pct,stage,done,total: progress(78+float(pct)*.21,stage,done,total))
-                       if progress else None)
+                       if progress else None, visual_fx_stack=visual_fx_stack)
         if cancel is not None and cancel.is_set():
             raise RuntimeError('Restoration cancelled.')
         # Copy across scratch volumes safely, then atomically replace destination.
