@@ -20,7 +20,15 @@ from pathlib import Path
 REPOSITORY = 'cazymf/Cazy-Studio'
 API_URL = 'https://api.github.com/repos/' + REPOSITORY + '/releases/latest'
 PRODUCT = 'CazyStudio'
-APP_VERSION = '0.4.6'
+APP_VERSION = '0.4.12'
+# The updater and the installed application must agree about their version.
+try:
+    _installed_version_text = Path(__file__).with_name('version.py').read_text(encoding='utf-8')
+    _installed_match = re.search(r"APP_VERSION\s*=\s*['\"](\d+\.\d+\.\d+)['\"]", _installed_version_text)
+    if _installed_match:
+        APP_VERSION = _installed_match.group(1)
+except OSError:
+    pass
 MAX_ZIP_BYTES = 120 * 1024 * 1024
 MAX_UNPACKED_BYTES = 230 * 1024 * 1024
 MAX_FILES = 80
