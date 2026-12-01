@@ -123,6 +123,9 @@ class Clip:
     caption_x: float = 0.5
     caption_y: float = 0.8
     caption_scale: float = 1.0
+    foreground_scale: float = 1.65
+    foreground_x: float = 0.5
+    foreground_y: float = 0.5
 
     @property
     def duration(self) -> float:
@@ -156,6 +159,9 @@ class Project:
     height: int = 720
     fps: int = 30
     crf: int = 20
+    canvas_mode: str = 'black'
+    canvas_blur: float = 50.0
+    canvas_brightness: float = 85.0
 
     @property
     def duration(self) -> float:
@@ -392,6 +398,58 @@ def _execute(cmd: list[str], progress: Callable[[str],None]|None, cancel=None) -
                 process.wait()
 
 
+def canvas_value(value, low, high, default):
+    try:value=float(value)
+    except (TypeError,ValueError):return default
+    return min(high,max(low,value)) if math.isfinite(value) else default
+
+
+def canvas_geometry(sw,sh,w,h,clip):
+    """Foreground size relative to aspect-preserving fit; center in canvas coordinates."""
+    scale=canvas_value(clip.foreground_scale,.25,4.,1.65)
+    fit=min(w/max(1,sw),h/max(1,sh))*scale
+    fw=max(2,round(sw*fit/2)*2);fh=max(2,round(sh*fit/2)*2)
+    cx=canvas_value(clip.foreground_x,0.,1.,.5)
+    cy=canvas_value(clip.foreground_y,0.,1.,.5)
+    return fw,fh,round((cx*w-fw/2)/2)*2,round((cy*h-fh/2)/2)*2
+
+
+def canvas_background_size(w,h):
+    scale=min(1.,360/min(w,h))
+    return max(2,round(w*scale/2)*2),max(2,round(h*scale/2)*2)
+
+
+def canvas_preview(frame,w,h,clip,project,source_size=None):
+    from PIL import Image,ImageOps,ImageFilter,ImageEnhance
+    sw,sh=source_size or frame.size
+    bw,bh=canvas_background_size(w,h)
+    bg=ImageOps.fit(frame.convert('RGB'),(bw,bh),Image.Resampling.BILINEAR)
+    blur=canvas_value(project.canvas_blur,0,100,50)
+    if blur:bg=bg.filter(ImageFilter.GaussianBlur(min(bw,bh)*.065*blur/100))
+    bg=ImageEnhance.Brightness(bg).enhance(canvas_value(project.canvas_brightness,0,150,85)/100)
+    bg=bg.resize((w,h),Image.Resampling.BILINEAR)
+    fw,fh,x,y=canvas_geometry(sw,sh,w,h,clip)
+    bg.paste(frame.resize((fw,fh),Image.Resampling.BILINEAR),(x,y))
+    return bg,(fw,fh,x,y)
+
+
+def canvas_filter(project,clip,info,speed):
+    w,h=project.width,project.height
+    fw,fh,x,y=canvas_geometry(info.width,info.height,w,h,clip)
+    bw,bh=canvas_background_size(w,h)
+    blur=canvas_value(project.canvas_blur,0,100,50)
+    brightness=canvas_value(project.canvas_brightness,0,150,85)/100
+    # Use the same decoded frame on both branches: no second input or audio.
+    bg=(f'scale={bw}:{bh}:force_original_aspect_ratio=increase:force_divisible_by=2,'
+        f'crop={bw}:{bh},setsar=1,format=yuv420p')
+    if blur:bg+=f',gblur=sigma={min(bw,bh)*.065*blur/100:.5f}'
+    # luma gain about black (limited-range video), not an additive brightness offset.
+    bg+=f",lutyuv=y='clip((val-16)*{brightness:.6f}+16,16,235)',scale={w}:{h}:flags=bilinear"
+    return (f'[0:v]setpts=(PTS-STARTPTS)/{speed:.6f},fps={project.fps},split=2[bgsrc][fgsrc];'
+            f'[bgsrc]{bg}[bg];[fgsrc]scale={fw}:{fh}:flags=lanczos,setsar=1,format=yuv420p[fg];'
+            f'[bg][fg]overlay=x={x}:y={y}:shortest=1,setsar=1,format=yuv420p[vbase]')
+
+
 def render(project: Project, output: str, progress: Callable[[str,int,int],None]|None = None, cancel=None) -> str:
     if not project.clips:
         raise ValueError('Add at least one video or image clip before exporting.')
@@ -441,6 +499,9 @@ def render(project: Project, output: str, progress: Callable[[str,int,int],None]
                   f'scale={project.width}:{project.height}:force_original_aspect_ratio=decrease,'
                   f'pad={project.width}:{project.height}:(ow-iw)/2:(oh-ih)/2:color=black,'
                   f'setsar=1,format=yuv420p[vbase]')
+            if project.canvas_mode=='blur':
+                vf=canvas_filter(project,clip,info,vf_speed)
+                cmd+=['-filter_complex_threads','1']
             if caption_idx is not None:
                 vf += f';[vbase][{caption_idx}:v]overlay=x=0:y=0:shortest=1,format=yuv420p[v]'
             else:

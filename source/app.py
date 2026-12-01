@@ -87,6 +87,9 @@ class Studio(tk.Tk):
         self._caption_monitor = None
         self._caption_hit = None
         self._caption_drag = None
+        self._canvas_edit=False
+        self._canvas_hit=None
+        self._canvas_drag=None
         self._caption_resize = None
         self._caption_cache = None
         self._pending_resize = None
@@ -244,7 +247,9 @@ class Studio(tk.Tk):
         self.preview_quality_cb.bind('<<ComboboxSelected>>',self._change_preview_quality)
         self._button(monitor_settings,'MATCH SOURCE',self.match_source,small=True).pack(side='right',padx=(6,0))
         self._button(monitor_settings,'PROJECT SETTINGS',self.project_settings_dialog,small=True).pack(side='right')
-        self._label(monitor_settings,'Auto = fastest  |  output settings are separate',8,MUTED).pack(side='left',padx=(9,0))
+        self._button(monitor_settings,'CANVAS',self.canvas_template_dialog,small=True).pack(side='left',padx=(6,0))
+        self.canvas_frame_btn=self._button(monitor_settings,'FRAME',self._canvas_toggle_edit,small=True)
+        self.canvas_frame_btn.pack(side='left',padx=(4,0))
         self.preview_area=tk.Frame(self.preview_panel,bg='#070b13')
         self.preview_area.pack(fill='both',expand=True,padx=16,pady=(0,9))
         self.preview_area.bind('<Configure>',self._preview_resized)
@@ -252,12 +257,13 @@ class Studio(tk.Tk):
                                     text='Drop footage into the timeline to start editing',
                                     font=('Segoe UI',13),bd=0,highlightthickness=0)
         self.preview_label.pack(fill='both',expand=True)
-        self.preview_label.bind('<Button-1>',self._caption_press)
-        self.preview_label.bind('<B1-Motion>',self._caption_move)
-        self.preview_label.bind('<ButtonRelease-1>',self._caption_release)
-        self.preview_label.bind('<Motion>',self._caption_hover)
+        self.preview_label.bind('<Button-1>',self._monitor_press)
+        self.preview_label.bind('<B1-Motion>',self._monitor_move)
+        self.preview_label.bind('<ButtonRelease-1>',self._monitor_release)
+        self.preview_label.bind('<Motion>',self._monitor_hover)
         self.preview_label.bind('<Leave>',lambda e:self.preview_label.configure(cursor=''))
-        self.preview_label.bind('<Button-3>',self._caption_reset)
+        self.preview_label.bind('<Button-3>',self._monitor_reset)
+        self.preview_label.bind('<MouseWheel>',self._canvas_wheel)
         controls=tk.Frame(self.preview_panel,bg=CARD)
         controls.pack(fill='x',padx=16,pady=(2,15))
         self._button(controls,'◀  Frame',lambda:self.seek(self.playhead - 1/self.project.fps),small=True).pack(side='left')
@@ -1337,6 +1343,127 @@ class Studio(tk.Tk):
             self.status_var.set(f'Project matched to {w}×{h} at {fps} FPS ({Path(path).name}).')
         except Exception as exc:messagebox.showerror('Match source',str(exc))
 
+    def canvas_template_dialog(self):
+        if self.exporting:return
+        dialog=tk.Toplevel(self)
+        dialog.title('Canvas templates / Auto Fill')
+        dialog.configure(bg=CARD);dialog.geometry('430x480');dialog.transient(self);dialog.grab_set()
+        self._label(dialog,'AUTO FILL CANVAS',14,ACCENT2,True).pack(anchor='w',padx=20,pady=(18,10))
+        self._label(dialog,'Canvas resolution',10,MUTED).pack(anchor='w',padx=20)
+        res=tk.StringVar(value=f'{self.project.width} × {self.project.height}' if self.project.canvas_mode=='blur' else '1080 × 1920')
+        ttk.Combobox(dialog,state='readonly',values=preview_tools.PROJECT_RESOLUTIONS,textvariable=res,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,12))
+        self._label(dialog,'Background template',10,MUTED).pack(anchor='w',padx=20)
+        mode=tk.StringVar(value='Auto Fill / Blurred video')
+        ttk.Combobox(dialog,state='readonly',values=('Auto Fill / Blurred video','Normal / Black'),textvariable=mode,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,8))
+        _,clip,_=self.project.clip_at(self.playhead)
+        blur=tk.DoubleVar(value=self.project.canvas_blur)
+        brightness=tk.DoubleVar(value=self.project.canvas_brightness)
+        zoom=tk.DoubleVar(value=100*(clip.foreground_scale if clip else 1.65))
+        for title,var,lo,hi in [('Background blur',blur,0,100),('Background brightness (%)',brightness,0,150),('Foreground size (%) — current clip',zoom,25,400)]:
+            self._label(dialog,title,10,MUTED).pack(anchor='w',padx=20,pady=(4,0))
+            tk.Scale(dialog,from_=lo,to=hi,orient='horizontal',variable=var,resolution=1,bg=CARD,fg=TEXT,highlightthickness=0,troughcolor=CARD2).pack(fill='x',padx=20)
+        def apply():
+            w,h=preview_tools.parse_resolution(res.get())
+            self._snapshot()
+            self.project.width,self.project.height=w,h
+            self.project.canvas_mode='blur' if mode.get().startswith('Auto Fill') else 'black'
+            self.project.canvas_blur=blur.get()
+            self.project.canvas_brightness=brightness.get()
+            if clip is not None:clip.foreground_scale=zoom.get()/100
+            self._canvas_edit=self.project.canvas_mode=='blur'
+            self.canvas_frame_btn.configure(text='FRAME ON' if self._canvas_edit else 'FRAME')
+            self._refresh_all()
+            self.status_var.set('Canvas template applied. Drag foreground or its corners; scroll to zoom.')
+            dialog.destroy()
+        self._button(dialog,'APPLY TEMPLATE',apply,True).pack(fill='x',padx=20,pady=12)
+
+    def _canvas_toggle_edit(self):
+        self._canvas_edit=not self._canvas_edit and self.project.canvas_mode=='blur'
+        self._canvas_drag=None
+        self.canvas_frame_btn.configure(text='FRAME ON' if self._canvas_edit else 'FRAME')
+        self._paint_caption_monitor()
+        self.status_var.set('Frame editing: drag clip to move, corners or wheel to resize.' if self._canvas_edit else 'Text editing / normal preview.')
+
+    def _canvas_handles(self,hit):
+        clip,left,top,w,h,fw,fh,x,y=hit
+        x1=max(3,x);x2=min(w-4,x+fw);y1=max(3,y);y2=min(h-4,y+fh)
+        return [(left+xx,top+yy) for xx,yy in ((x1,y1),(x2,y1),(x1,y2),(x2,y2))]
+
+    def _canvas_target(self,event):
+        hit=getattr(self,'_canvas_hit',None)
+        if not self._canvas_edit or not hit or self.project.canvas_mode!='blur':return None
+        clip,left,top,w,h,fw,fh,x,y=hit
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not clip:return None
+        if not (left<=event.x<=left+w and top<=event.y<=top+h):return None
+        for i,(hx,hy) in enumerate(self._canvas_handles(hit)):
+            if abs(event.x-hx)<=9 and abs(event.y-hy)<=9:return i
+        if x<=event.x-left<=x+fw and y<=event.y-top<=y+fh:return 'move'
+        return None
+
+    def _monitor_press(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_press(event)
+        target=self._canvas_target(event)
+        if self.exporting or target is None:return
+        self._stop_preview_audio()
+        self._invalidate_monitor_fx()
+        clip,left,top,w,h,fw,fh,x,y=self._canvas_hit
+        # Project-normalized position and proportional scaling from the visible handle.
+        vx=event.x-(left+x+fw/2);vy=event.y-(top+y+fh/2)
+        self._canvas_drag=(clip,target,event.x,event.y,w,h,vx,vy,clip.foreground_scale,clip.foreground_x,clip.foreground_y,False)
+        return 'break'
+
+    def _monitor_move(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_move(event)
+        if not self._canvas_drag:return
+        clip,target,sx,sy,w,h,vx,vy,scale,cx,cy,snapped=self._canvas_drag
+        _,current,_=self.project.clip_at(self.playhead)
+        if clip is not current:self._canvas_drag=None;return
+        dx,dy=event.x-sx,event.y-sy
+        if not snapped:
+            if abs(dx)+abs(dy)<2:return
+            self._snapshot()
+            self._canvas_drag=self._canvas_drag[:-1]+(True,)
+        if target=='move':
+            clip.foreground_x=engine.canvas_value(cx+dx/w,0,1,.5)
+            clip.foreground_y=engine.canvas_value(cy+dy/h,0,1,.5)
+        else:
+            factor=1+(dx*vx+dy*vy)/max(1,vx*vx+vy*vy)
+            clip.foreground_scale=engine.canvas_value(scale*factor,.25,4,1.65)
+        self._paint_caption_monitor()
+        return 'break'
+
+    def _monitor_release(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_release(event)
+        if self._canvas_drag:
+            self._canvas_drag=None
+            self.status_var.set('Foreground framing saved in project. Ctrl+Z to undo.')
+        return 'break'
+
+    def _monitor_hover(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_hover(event)
+        target=self._canvas_target(event)
+        self.preview_label.configure(cursor='fleur' if target=='move' else 'sizing' if target is not None else '')
+
+    def _monitor_reset(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_reset(event)
+        if self.exporting or not self._canvas_hit:return
+        clip=self._canvas_hit[0]
+        self._snapshot()
+        clip.foreground_scale,clip.foreground_x,clip.foreground_y=1.65,.5,.5
+        self._paint_caption_monitor()
+        return 'break'
+
+    def _canvas_wheel(self,event):
+        if not self._canvas_edit or self.project.canvas_mode!='blur' or self.exporting or not self._canvas_hit:return
+        clip=self._canvas_hit[0]
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not clip:return
+        self._snapshot()
+        clip.foreground_scale=engine.canvas_value(clip.foreground_scale*(1.1 if event.delta>0 else 1/1.1),.25,4,1.65)
+        self._paint_caption_monitor()
+        return 'break'
+
     def project_settings_dialog(self):
         dialog=tk.Toplevel(self)
         dialog.title('Project Format (independent of preview and export)')
@@ -1469,6 +1596,7 @@ class Studio(tk.Tk):
             self._fx_preview_key=key;self._invalidate_monitor_fx()
         if self._caption_monitor is not None and self._caption_monitor[0] is not clip:
             self._caption_monitor=self._caption_hit=self._caption_drag=self._caption_resize=None
+            self._canvas_hit=self._canvas_drag=None
         if clip is None:
             self.preview_generation=self.preview_decoder.invalidate()
             self.preview_label.configure(image='',text='Import your first clip  ↗\n\nThen add it to the timeline.')
@@ -1503,19 +1631,31 @@ class Studio(tk.Tk):
         frame=raw.copy()
         self._caption_hit=None
         text=clip.caption.strip()
-        if text:
+        self._canvas_hit=None
+        auto_fill=getattr(self.project,'canvas_mode','black')=='blur'
+        if text or auto_fill:
             pw,ph=int(self.project.width),int(self.project.height)
             scale=min(width/pw,height/ph)
             fw,fh=max(1,round(pw*scale)),max(1,round(ph*scale))
-            frame.thumbnail((fw,fh),Image.Resampling.BILINEAR)
-            # Match the export's project canvas, including its letterbox bars.
-            canvas=Image.new('RGB',(fw,fh),'black')
-            canvas.paste(frame,((fw-frame.width)//2,(fh-frame.height)//2))
-            frame=canvas
+            if auto_fill:
+                frame,(cw,ch,cx,cy)=engine.canvas_preview(raw,fw,fh,clip,self.project)
+                left,top=(width-fw)//2,(height-fh)//2
+                self._canvas_hit=(clip,left,top,fw,fh,cw,ch,cx,cy)
+                if getattr(self,'_canvas_edit',False) and not getattr(self,'playing',False):
+                    draw=ImageDraw.Draw(frame)
+                    points=self._canvas_handles(self._canvas_hit)
+                    x1,y1=points[0];x2,y2=points[3]
+                    draw.rectangle((x1-left,y1-top,x2-left,y2-top),outline=ACCENT2,width=1)
+                    for hx,hy in points:draw.rectangle((hx-left-3,hy-top-3,hx-left+3,hy-top+3),fill='white',outline=ACCENT2)
+            else:
+                frame.thumbnail((fw,fh),Image.Resampling.BILINEAR)
+                canvas=Image.new('RGB',(fw,fh),'black')
+                canvas.paste(frame,((fw-frame.width)//2,(fh-frame.height)//2))
+                frame=canvas
             size=engine.caption_scale_value(clip.caption_scale)
             key=(text,pw,ph,fw,fh,size)
             if self._caption_cache is None or self._caption_cache[0]!=key:
-                bitmap=engine.caption_bitmap(text,pw,ph,scale=size)
+                bitmap=engine.caption_bitmap(text,pw,ph,scale=size) if text else None
                 if bitmap is not None:
                     bw,bh=bitmap.size
                     scaled=bitmap.resize((max(1,round(bw*fw/pw)),max(1,round(bh*fh/ph))),Image.Resampling.LANCZOS)
@@ -1528,7 +1668,7 @@ class Studio(tk.Tk):
                 frame.paste(bitmap,(x,y),bitmap)
                 left,top=(width-fw)//2,(height-fh)//2
                 self._caption_hit=(clip,left,top,fw,fh,x,y,bitmap.width,bitmap.height)
-                if not getattr(self,'playing',False):
+                if not getattr(self,'playing',False) and not (auto_fill and getattr(self,'_canvas_edit',False)):
                     draw=ImageDraw.Draw(frame)
                     draw.rectangle((max(0,x-2),max(0,y-2),
                         min(fw-1,x+bitmap.width+1),min(fh-1,y+bitmap.height+1)),outline=ACCENT2,width=1)
@@ -2146,8 +2286,8 @@ def _editor_clip_command(ff,clip,info,w,h,fps,frames,output,crf,hardware,
 
 def _editor_fast_render(project,output,report,cancel,master=False):
     """GPU-accelerated editor timeline; captions stay with the established renderer."""
-    if any(str(getattr(c,'caption','')).strip() for c in project.clips):
-        report('Captions detected — using original editor renderer',0,100)
+    if getattr(project,'canvas_mode','black')=='blur' or any(str(getattr(c,'caption','')).strip() for c in project.clips):
+        report('Canvas or captions detected — using compositing renderer',0,100)
         if getattr(project,'_cazy_music_segments',None) is not None or getattr(project,'_cazy_track_settings',None) is not None or getattr(project,'_cazy_detached_audio',None):
             return _render_editor_segmented_standard(project,str(output),report,cancel)
         return engine.render(project,str(output),report,cancel)
