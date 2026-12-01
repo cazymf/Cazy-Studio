@@ -73,6 +73,64 @@ class CanvasTests(unittest.TestCase):
         self.assertGreater(c.foreground_scale,1.65)
         self.assertEqual(len(saved),2)
 
+    def test_caption_priority_and_drag_capture(self):
+        from types import SimpleNamespace
+        tree=ast.parse((ROOT/'source'/'app.py').read_text(encoding='utf-8'))
+        studio=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Studio')
+        names={'_canvas_handles','_canvas_target','_monitor_press','_monitor_move','_monitor_release',
+               '_caption_under_mouse','_caption_corners','_caption_handle','_caption_press','_caption_move',
+               '_caption_release','_caption_sync_size'}
+        nodes=[n for n in studio.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        ns={'engine':engine}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),'layer_methods','exec'),ns)
+        class Dummy:pass
+        for name in names:setattr(Dummy,name,ns[name])
+        a=Dummy()
+        c=engine.Clip('x','image',caption='Hello',caption_x=.5,caption_y=.5)
+        a.project=engine.Project(clips=[c],canvas_mode='blur',width=1080,height=1920)
+        a.playhead=0;a.exporting=False;a._canvas_edit=True;a._monitor_selection='frame'
+        a._canvas_drag=a._caption_drag=a._caption_resize=None
+        a._canvas_hit=(c,100,0,270,480,446,250,-88,115)
+        a._caption_hit=(c,100,0,270,480,105,228,60,24)
+        saved=[]
+        a._snapshot=lambda:saved.append(copy.deepcopy(a.project))
+        a._stop_preview_audio=lambda:None
+        a._invalidate_monitor_fx=lambda:None
+        a._paint_caption_monitor=lambda:None
+        a._caption_hover=lambda event:None
+        a.status_var=SimpleNamespace(set=lambda _:None)
+        evt=lambda x,y:SimpleNamespace(x=x,y=y)
+        a._monitor_press(evt(235,240))
+        self.assertEqual(a._monitor_selection,'text')
+        self.assertIsNotNone(a._caption_drag)
+        self.assertIsNone(a._canvas_drag)
+        a._monitor_move(evt(235,384))
+        a._monitor_release(evt(235,384))
+        self.assertAlmostEqual(c.caption_y,.8)
+        self.assertEqual(c.foreground_y,.5)
+        self.assertIsNone(a._caption_drag)
+        self.assertEqual(len(saved),1)
+        # A video-body click switches back to frame, without touching the caption.
+        a._caption_hit=(c,100,0,270,480,105,372,60,24)
+        a._monitor_press(evt(170,200))
+        a._monitor_move(evt(170,248))
+        a._monitor_release(evt(170,248))
+        self.assertEqual(a._monitor_selection,'frame')
+        self.assertAlmostEqual(c.foreground_y,.6)
+        self.assertAlmostEqual(c.caption_y,.8)
+        self.assertEqual(len(saved),2)
+        # Select caption, then drag its corner to resize, not the video.
+        a._monitor_press(evt(235,384))
+        a._monitor_release(evt(235,384))
+        hx,hy=a._caption_corners(a._caption_hit)[3]
+        a._monitor_press(evt(hx,hy))
+        self.assertIsNotNone(a._caption_resize)
+        a._monitor_move(evt(hx+25,hy+12))
+        a._monitor_release(evt(hx+25,hy+12))
+        self.assertGreater(c.caption_scale,1.)
+        self.assertEqual(c.foreground_scale,1.65)
+        self.assertEqual(len(saved),3)
+
     @unittest.skipIf(os.name=='nt','FFmpeg export verified on Linux')
     def test_export(self):
         with tempfile.TemporaryDirectory() as d:

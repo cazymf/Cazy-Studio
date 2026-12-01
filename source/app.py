@@ -88,6 +88,7 @@ class Studio(tk.Tk):
         self._caption_hit = None
         self._caption_drag = None
         self._canvas_edit=False
+        self._monitor_selection='frame'
         self._canvas_hit=None
         self._canvas_drag=None
         self._caption_resize = None
@@ -1376,6 +1377,7 @@ class Studio(tk.Tk):
             self.project.canvas_brightness=brightness.get()
             if clip is not None:clip.foreground_scale=zoom.get()/100
             self._canvas_edit=self.project.canvas_mode=='blur'
+            self._monitor_selection='frame' if self._canvas_edit else 'text'
             self.canvas_frame_btn.configure(text='FRAME ON' if self._canvas_edit else 'FRAME')
             self._refresh_all()
             self.status_var.set('Canvas template applied. Drag foreground or its corners; scroll to zoom.')
@@ -1384,10 +1386,11 @@ class Studio(tk.Tk):
 
     def _canvas_toggle_edit(self):
         self._canvas_edit=not self._canvas_edit and self.project.canvas_mode=='blur'
+        self._monitor_selection='frame' if self._canvas_edit else 'text'
         self._canvas_drag=None
         self.canvas_frame_btn.configure(text='FRAME ON' if self._canvas_edit else 'FRAME')
         self._paint_caption_monitor()
-        self.status_var.set('Frame editing: drag clip to move, corners or wheel to resize.' if self._canvas_edit else 'Text editing / normal preview.')
+        self.status_var.set('Frame editing: click text to move it; click video to frame it. Corners resize.' if self._canvas_edit else 'Text editing / normal preview.')
 
     def _canvas_handles(self,hit):
         clip,left,top,w,h,fw,fh,x,y=hit
@@ -1407,18 +1410,31 @@ class Studio(tk.Tk):
         return None
 
     def _monitor_press(self,event):
+        if self.exporting:return
+        self._canvas_drag=self._caption_drag=self._caption_resize=None
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_press(event)
+        selected=getattr(self,'_monitor_selection','frame')
+        if getattr(self,'_caption_hit',None) is not None:
+            # The text is above the video: clicking it always wins hit testing.
+            if self._caption_under_mouse(event) or (selected=='text' and self._caption_handle(event) is not None):
+                self._monitor_selection='text'
+                return self._caption_press(event,allow_resize=selected=='text')
         target=self._canvas_target(event)
-        if self.exporting or target is None:return
+        if target is None:return
+        self._monitor_selection='frame'
         self._stop_preview_audio()
         self._invalidate_monitor_fx()
         clip,left,top,w,h,fw,fh,x,y=self._canvas_hit
         # Project-normalized position and proportional scaling from the visible handle.
         vx=event.x-(left+x+fw/2);vy=event.y-(top+y+fh/2)
         self._canvas_drag=(clip,target,event.x,event.y,w,h,vx,vy,clip.foreground_scale,clip.foreground_x,clip.foreground_y,False)
+        self._paint_caption_monitor()
         return 'break'
 
     def _monitor_move(self,event):
+        # Keep the target chosen on mouse-down even when the cursor crosses layers.
+        if getattr(self,'_caption_drag',None) is not None or getattr(self,'_caption_resize',None) is not None:
+            return self._caption_move(event)
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_move(event)
         if not self._canvas_drag:return
         clip,target,sx,sy,w,h,vx,vy,scale,cx,cy,snapped=self._canvas_drag
@@ -1439,6 +1455,8 @@ class Studio(tk.Tk):
         return 'break'
 
     def _monitor_release(self,event):
+        if getattr(self,'_caption_drag',None) is not None or getattr(self,'_caption_resize',None) is not None:
+            return self._caption_release(event)
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_release(event)
         if self._canvas_drag:
             self._canvas_drag=None
@@ -1447,6 +1465,10 @@ class Studio(tk.Tk):
 
     def _monitor_hover(self,event):
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_hover(event)
+        if getattr(self,'_caption_hit',None) is not None and (self._caption_under_mouse(event) or (getattr(self,'_monitor_selection','frame')=='text' and self._caption_handle(event) is not None)):
+            if getattr(self,'_monitor_selection','frame')=='text':return self._caption_hover(event)
+            self.preview_label.configure(cursor='fleur')
+            return
         target=self._canvas_target(event)
         cursor='fleur' if target=='move' else ('size_nw_se' if os.name=='nt' else 'sizing') if target is not None else ''
         try:self.preview_label.configure(cursor=cursor)
@@ -1454,6 +1476,9 @@ class Studio(tk.Tk):
 
     def _monitor_reset(self,event):
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_reset(event)
+        if getattr(self,'_caption_hit',None) is not None and self._caption_under_mouse(event):
+            self._monitor_selection='text'
+            return self._caption_reset(event)
         if self.exporting or not self._canvas_hit:return
         clip=self._canvas_hit[0]
         self._snapshot()
@@ -1648,7 +1673,7 @@ class Studio(tk.Tk):
                 frame,(cw,ch,cx,cy)=engine.canvas_preview(raw,fw,fh,clip,self.project)
                 left,top=(width-fw)//2,(height-fh)//2
                 self._canvas_hit=(clip,left,top,fw,fh,cw,ch,cx,cy)
-                if getattr(self,'_canvas_edit',False) and not getattr(self,'playing',False):
+                if getattr(self,'_canvas_edit',False) and not getattr(self,'playing',False) and (getattr(self,'_monitor_selection','frame')!='text' or not text):
                     draw=ImageDraw.Draw(frame)
                     points=self._canvas_handles(self._canvas_hit)
                     x1,y1=points[0];x2,y2=points[3]
@@ -1675,7 +1700,7 @@ class Studio(tk.Tk):
                 frame.paste(bitmap,(x,y),bitmap)
                 left,top=(width-fw)//2,(height-fh)//2
                 self._caption_hit=(clip,left,top,fw,fh,x,y,bitmap.width,bitmap.height)
-                if not getattr(self,'playing',False) and not (auto_fill and getattr(self,'_canvas_edit',False)):
+                if not getattr(self,'playing',False) and (not (auto_fill and getattr(self,'_canvas_edit',False)) or getattr(self,'_monitor_selection','frame')=='text'):
                     draw=ImageDraw.Draw(frame)
                     draw.rectangle((max(0,x-2),max(0,y-2),
                         min(fw-1,x+bitmap.width+1),min(fh-1,y+bitmap.height+1)),outline=ACCENT2,width=1)
@@ -1722,8 +1747,8 @@ class Studio(tk.Tk):
         if 0<=index<len(self.project.clips) and self.project.clips[index] is clip and hasattr(self,'caption_size_var'):
             self.caption_size_var.set(f'{clip.caption_scale*100:.1f}')
 
-    def _caption_press(self,event):
-        handle=self._caption_handle(event)
+    def _caption_press(self,event,allow_resize=True):
+        handle=self._caption_handle(event) if allow_resize else None
         if self.exporting or (handle is None and not self._caption_under_mouse(event)):return
         self._stop_preview_audio()
         self._invalidate_monitor_fx()
