@@ -83,7 +83,11 @@ class Studio(tk.Tk):
         self._fx_preview_serial=-1
         self._fx_preview_key=None
         self._fx_preview_worker=_MonitorFXWorker()
-        self.preview_caption = ''
+        self.preview_caption = (None, '')
+        self._caption_monitor = None
+        self._caption_hit = None
+        self._caption_drag = None
+        self._caption_cache = None
         self._pending_resize = None
         self.quality_lab_window = None
         self.active_section = 'editor'
@@ -245,8 +249,14 @@ class Studio(tk.Tk):
         self.preview_area.bind('<Configure>',self._preview_resized)
         self.preview_label=tk.Label(self.preview_area,bg='#070b13',fg=MUTED,
                                     text='Drop footage into the timeline to start editing',
-                                    font=('Segoe UI',13))
+                                    font=('Segoe UI',13),bd=0,highlightthickness=0)
         self.preview_label.pack(fill='both',expand=True)
+        self.preview_label.bind('<Button-1>',self._caption_press)
+        self.preview_label.bind('<B1-Motion>',self._caption_move)
+        self.preview_label.bind('<ButtonRelease-1>',self._caption_release)
+        self.preview_label.bind('<Motion>',self._caption_hover)
+        self.preview_label.bind('<Leave>',lambda e:self.preview_label.configure(cursor=''))
+        self.preview_label.bind('<Button-3>',self._caption_reset)
         controls=tk.Frame(self.preview_panel,bg=CARD)
         controls.pack(fill='x',padx=16,pady=(2,15))
         self._button(controls,'◀  Frame',lambda:self.seek(self.playhead - 1/self.project.fps),small=True).pack(side='left')
@@ -1401,13 +1411,15 @@ class Studio(tk.Tk):
         key=(id(self.project),idx,json.dumps(stack,sort_keys=True))
         if key!=self._fx_preview_key:
             self._fx_preview_key=key;self._invalidate_monitor_fx()
+        if self._caption_monitor is not None and self._caption_monitor[0] is not clip:
+            self._caption_monitor=self._caption_hit=self._caption_drag=None
         if clip is None:
             self.preview_generation=self.preview_decoder.invalidate()
             self.preview_label.configure(image='',text='Import your first clip  ↗\n\nThen add it to the timeline.')
             self.cached_pic=None
             return
         source_time=clip.start+local*clip.speed
-        self.preview_caption=clip.caption.splitlines()[0][:100] if clip.caption.strip() else ''
+        self.preview_caption=(clip,clip.caption.strip())
         self.preview_generation=self.preview_decoder.request(
             clip.path, clip.kind, source_time,
             max(160,self.preview_area.winfo_width()-4),
@@ -1415,22 +1427,111 @@ class Studio(tk.Tk):
             self.preview_quality_var.get())
 
     def _display_monitor_frame(self,frame,caption):
-        width=max(160,self.preview_area.winfo_width()-4)
-        height=max(100,self.preview_area.winfo_height()-4)
-        frame.thumbnail((width,height),Image.Resampling.BILINEAR)
-        if caption:
-            draw=ImageDraw.Draw(frame)
-            fontsize=max(13,frame.width//32)
-            try:
-                fontpath=('C:/Windows/Fonts/arialbd.ttf' if os.name=='nt' else '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
-                font=ImageFont.truetype(fontpath,fontsize)
-            except OSError:font=ImageFont.load_default()
-            bbox=draw.textbbox((0,0),caption,font=font)
-            x=(frame.width-(bbox[2]-bbox[0]))/2
-            draw.text((x,frame.height*.8),caption,font=font,fill='white',stroke_width=2,stroke_fill='black')
+        clip,text=caption
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not clip:
+            return
+        # Retain the unpainted decoded frame for immediate drag feedback.
+        self._caption_monitor=(clip,frame)
+        self._paint_caption_monitor()
+        self.preview_count+=1
+
+    def _paint_caption_monitor(self):
+        if self._caption_monitor is None:return
+        clip,raw=self._caption_monitor
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not clip:return
+        width=max(1,self.preview_label.winfo_width())
+        height=max(1,self.preview_label.winfo_height())
+        if width<=1 or height<=1:return
+        frame=raw.copy()
+        self._caption_hit=None
+        text=clip.caption.strip()
+        if text:
+            pw,ph=int(self.project.width),int(self.project.height)
+            scale=min(width/pw,height/ph)
+            fw,fh=max(1,round(pw*scale)),max(1,round(ph*scale))
+            frame.thumbnail((fw,fh),Image.Resampling.BILINEAR)
+            # Match the export's project canvas, including its letterbox bars.
+            canvas=Image.new('RGB',(fw,fh),'black')
+            canvas.paste(frame,((fw-frame.width)//2,(fh-frame.height)//2))
+            frame=canvas
+            key=(text,pw,ph,fw,fh)
+            if self._caption_cache is None or self._caption_cache[0]!=key:
+                bitmap=engine.caption_bitmap(text,pw,ph)
+                if bitmap is not None:
+                    bw,bh=bitmap.size
+                    scaled=bitmap.resize((max(1,round(bw*fw/pw)),max(1,round(bh*fh/ph))),Image.Resampling.LANCZOS)
+                    self._caption_cache=(key,bw,bh,scaled)
+                else:self._caption_cache=None
+            if self._caption_cache is not None:
+                _,bw,bh,bitmap=self._caption_cache
+                px,py=engine.caption_placement(pw,ph,bw,bh,clip.caption_x,clip.caption_y)
+                x,y=round(px*fw/pw),round(py*fh/ph)
+                frame.paste(bitmap,(x,y),bitmap)
+                left,top=(width-fw)//2,(height-fh)//2
+                self._caption_hit=(clip,left,top,fw,fh,x,y,bitmap.width,bitmap.height)
+                if self._caption_drag is not None:
+                    ImageDraw.Draw(frame).rectangle((max(0,x-2),max(0,y-2),
+                        min(fw-1,x+bitmap.width+1),min(fh-1,y+bitmap.height+1)),outline=ACCENT2,width=1)
+        else:frame.thumbnail((width,height),Image.Resampling.BILINEAR)
         self.cached_pic=ImageTk.PhotoImage(frame)
         self.preview_label.configure(image=self.cached_pic,text='')
-        self.preview_count+=1
+
+    def _caption_under_mouse(self,event):
+        hit=self._caption_hit
+        if hit is None:return False
+        clip,left,top,fw,fh,x,y,bw,bh=hit
+        _,current,_=self.project.clip_at(self.playhead)
+        return current is clip and left+x-6<=event.x<=left+x+bw+6 and top+y-6<=event.y<=top+y+bh+6
+
+    def _caption_hover(self,event):
+        self.preview_label.configure(cursor='fleur' if self._caption_drag or self._caption_under_mouse(event) else '')
+
+    def _caption_press(self,event):
+        if self.exporting or not self._caption_under_mouse(event):return
+        self._stop_preview_audio()
+        self._invalidate_monitor_fx()
+        clip,left,top,fw,fh,x,y,bw,bh=self._caption_hit
+        self._caption_drag=(clip,event.x-(left+x+bw/2),event.y-(top+y+bh/2),False)
+        self._paint_caption_monitor()
+        return 'break'
+
+    def _caption_move(self,event):
+        if self._caption_drag is None or self._caption_hit is None:return
+        clip,dx,dy,snapped=self._caption_drag
+        shown,left,top,fw,fh,x,y,bw,bh=self._caption_hit
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not clip or shown is not clip:
+            self._caption_drag=None;return
+        nx=max(bw/(2*fw),min(1-bw/(2*fw),(event.x-left-dx)/fw))
+        ny=max(bh/(2*fh),min(1-bh/(2*fh),(event.y-top-dy)/fh))
+        if not snapped:
+            if abs(nx-(x+bw/2)/fw)<1/fw and abs(ny-(y+bh/2)/fh)<1/fh:return
+            self._snapshot()
+            self._caption_drag=(clip,dx,dy,True)
+        clip.caption_x,clip.caption_y=nx,ny
+        self._paint_caption_monitor()
+        return 'break'
+
+    def _caption_release(self,event):
+        if self._caption_drag is None:return
+        moved=self._caption_drag[3]
+        self._caption_drag=None
+        self._paint_caption_monitor()
+        if moved:self.status_var.set('Caption moved. Ctrl+Z to undo; right-click text to reset.')
+        self._caption_hover(event)
+        return 'break'
+
+    def _caption_reset(self,event):
+        if self.exporting or not self._caption_under_mouse(event):return
+        clip=self._caption_hit[0]
+        if (clip.caption_x,clip.caption_y)!=(.5,.8):
+            self._snapshot()
+            clip.caption_x,clip.caption_y=.5,.8
+            self._paint_caption_monitor()
+            self.status_var.set('Caption position reset.')
+        return 'break'
 
     def _poll_preview(self):
         try:
@@ -1444,6 +1545,7 @@ class Studio(tk.Tk):
                     if error:
                         self.preview_label.configure(image='',text='Cannot preview this frame\n'+error[:130])
                         self.cached_pic=None
+                        self._caption_monitor=self._caption_hit=self._caption_drag=None
                     elif frame is not None:
                         stack=self._monitor_fx_stack()
                         if stack:

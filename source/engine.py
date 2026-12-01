@@ -1,0 +1,459 @@
+"""Cazy Studio: headless project model, FFmpeg pipeline and project serialization.
+Designed for Windows Python 3.11; can be unit-tested independently of the GUI.
+"""
+from __future__ import annotations
+import copy
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+from typing import Callable
+
+VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v'}
+AUDIO_EXTENSIONS = {'.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.opus'}
+IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff'}
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | IMAGE_EXTENSIONS
+
+
+def kind_for(path: str) -> str:
+    extension = Path(path).suffix.lower()
+    if extension in IMAGE_EXTENSIONS:
+        return 'image'
+    if extension in AUDIO_EXTENSIONS:
+        return 'audio'
+    if extension in VIDEO_EXTENSIONS:
+        return 'video'
+    return 'unknown'
+
+
+def get_ffmpeg() -> str:
+    ff = shutil.which('ffmpeg')
+    if ff:
+        return ff
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        raise RuntimeError('FFmpeg not available. Run Setup_Cazy_Studio.bat.') from exc
+
+
+def get_ffprobe() -> str | None:
+    return shutil.which('ffprobe')
+
+
+@dataclass
+class MediaInfo:
+    duration: float = 0.0
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    has_audio: bool = False
+    kind: str = 'unknown'
+
+
+def probe(path: str) -> MediaInfo:
+    path = os.path.abspath(path)
+    k = kind_for(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    if k == 'unknown':
+        raise ValueError('Unsupported media format: ' + Path(path).suffix)
+    if k == 'image':
+        from PIL import Image
+        with Image.open(path) as im:
+            w, h = im.size
+        return MediaInfo(5.0, w, h, 0, False, k)
+
+    fp = get_ffprobe()
+    if fp:
+        cmd = [fp, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate', '-of', 'json', path]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=30)
+        if r.returncode == 0:
+            try:
+                raw = json.loads(r.stdout)
+                d = float(raw.get('format', {}).get('duration') or 0)
+                w = h = 0
+                fps = 0.0
+                has_audio = False
+                for s in raw.get('streams', []):
+                    if s.get('codec_type') == 'audio':
+                        has_audio = True
+                    if s.get('codec_type') == 'video' and not w:
+                        w, h = int(s.get('width') or 0), int(s.get('height') or 0)
+                        rat = s.get('avg_frame_rate') or '0/1'
+                        try:
+                            a,b = rat.split('/')
+                            fps = float(a) / float(b) if float(b) else 0
+                        except (ValueError, ZeroDivisionError):
+                            pass
+                if d > 0:
+                    return MediaInfo(d, w, h, fps, has_audio, k)
+            except (ValueError, KeyError, TypeError):
+                pass
+
+    # FFmpeg's probe is available even when no standalone ffprobe binary is bundled.
+    r = subprocess.run([get_ffmpeg(), '-hide_banner', '-i', path], capture_output=True, text=True,
+                       errors='replace', timeout=35)
+    s = r.stderr
+    m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', s)
+    duration = float(m.group(1))*3600 + float(m.group(2))*60 + float(m.group(3)) if m else 0
+    dims = re.search(r'Video:.*?\b(\d{2,5})x(\d{2,5})\b', s)
+    w, h = (int(dims.group(1)), int(dims.group(2))) if dims else (0, 0)
+    fpsm = re.search(r'\b(\d+(?:\.\d+)?)\s+fps\b', next((ln for ln in s.splitlines() if 'Video:' in ln and 'fps' in ln), ''))
+    return MediaInfo(duration, w, h, float(fpsm.group(1)) if fpsm else 0,
+                     bool(re.search(r'\bAudio:', s)), k)
+
+
+@dataclass
+class Clip:
+    path: str
+    kind: str
+    start: float = 0.0
+    end: float = 5.0
+    speed: float = 1.0
+    volume: float = 1.0
+    caption: str = ''
+    caption_x: float = 0.5
+    caption_y: float = 0.8
+
+    @property
+    def duration(self) -> float:
+        return max(0, self.end - self.start) / self.speed
+
+    @property
+    def label(self) -> str:
+        return Path(self.path).stem
+
+    def validate(self) -> None:
+        if self.kind not in ('video', 'image'):
+            raise ValueError('Only video and image clips can be placed on the video timeline.')
+        if not (0.10 <= self.speed <= 4):
+            raise ValueError('Clip speed must be between 0.10 and 4.00.')
+        if not (0 <= self.volume <= 2):
+            raise ValueError('Clip volume must be between 0 and 2.')
+        if self.start < 0 or self.end <= self.start or self.end - self.start < 0.08:
+            raise ValueError('Clip trim is invalid (minimum 0.08 seconds).')
+        if not os.path.exists(self.path):
+            raise FileNotFoundError(self.path)
+
+
+@dataclass
+class Project:
+    name: str = 'Untitled project'
+    clips: list[Clip] = field(default_factory=list)
+    music_path: str = ''
+    music_volume: float = 0.28
+    music_offset: float = 0
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+    crf: int = 20
+
+    @property
+    def duration(self) -> float:
+        return sum(c.duration for c in self.clips)
+
+    def clip_at(self, timestamp: float) -> tuple[int, Clip | None, float]:
+        pos = 0.0
+        for i, clip in enumerate(self.clips):
+            if timestamp < pos + clip.duration or (i == len(self.clips)-1 and timestamp <= pos + clip.duration):
+                return i, clip, max(0.0, min(clip.duration, timestamp-pos))
+            pos += clip.duration
+        return -1, None, 0.0
+
+    def position_of(self, index: int) -> float:
+        return sum(c.duration for c in self.clips[:index])
+
+    def to_json(self) -> str:
+        return json.dumps({'format': 'cazy-studio', 'version': 1, **asdict(self)}, ensure_ascii=False, indent=2)
+
+    @classmethod
+    def from_json(cls, data: str) -> 'Project':
+        src = json.loads(data)
+        if src.get('format') != 'cazy-studio' or src.get('version') != 1:
+            raise ValueError('Unrecognized Cazy Studio project file.')
+        clips = [Clip(**{k:v for k,v in c.items() if k in Clip.__dataclass_fields__}) for c in src.get('clips', [])]
+        fields = {k:v for k,v in src.items() if k in cls.__dataclass_fields__ and k != 'clips'}
+        return cls(clips=clips, **fields)
+
+
+def add_media(project: Project, path: str) -> Clip:
+    info = probe(path)
+    if info.kind == 'audio':
+        project.music_path = os.path.abspath(path)
+        raise ValueError('Audio was assigned as background music. Use the Music controls to edit it.')
+    end = 5.0 if info.kind == 'image' else info.duration
+    if end < .1:
+        raise ValueError('Could not determine the video length.')
+    new_clip = Clip(path=os.path.abspath(path), kind=info.kind, start=0, end=end)
+    project.clips.append(new_clip)
+    return new_clip
+
+
+def split_clip(project: Project, index: int, timeline_time: float) -> bool:
+    if index < 0 or index >= len(project.clips):
+        return False
+    old = project.clips[index]
+    clip_position = project.position_of(index)
+    local = timeline_time - clip_position
+    if local <= .08 or local >= old.duration - .08:
+        return False
+    split_src = old.start + local * old.speed
+    first = copy.deepcopy(old)
+    second = copy.deepcopy(old)
+    first.end = split_src
+    second.start = split_src
+    project.clips[index:index+1] = [first, second]
+    return True
+
+
+def fmt_time(t: float) -> str:
+    t = max(0., float(t))
+    return f'{int(t//60):02d}:{t%60:05.2f}'
+
+
+def caption_bitmap(text: str, width: int, height: int):
+    """Tight RGBA caption bitmap shared by preview and export."""
+    from PIL import Image, ImageDraw, ImageFont
+    fontpath = next((p for p in [
+        os.path.join(os.environ.get('WINDIR', ''), 'Fonts', 'arialbd.ttf'),
+        'C:/Windows/Fonts/arialbd.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    ] if os.path.exists(p)), None)
+    size = max(20, round(width / 31))
+    try:
+        font = ImageFont.truetype(fontpath, size) if fontpath else ImageFont.load_default()
+    except OSError:
+        font = ImageFont.load_default()
+    stroke = max(1, size // 12)
+    draw = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
+    lines = []
+    for paragraph in text.splitlines()[:4]:
+        chunk = ''
+        for word in paragraph.split():
+            trial = (chunk + ' ' + word).strip()
+            if chunk and draw.textlength(trial, font=font) > width * .83:
+                lines.append(chunk)
+                chunk = word
+            else:
+                chunk = trial
+        if chunk:
+            lines.append(chunk)
+    lines = lines[:4]
+    if not lines:
+        return None
+    boxes = [draw.textbbox((0, 0), line, font=font, stroke_width=stroke) for line in lines]
+    bw = max(b[2]-b[0] for b in boxes)
+    lh = max(round(size*1.3), max(b[3]-b[1] for b in boxes))
+    bh = (len(lines)-1)*lh + boxes[-1][3]-boxes[-1][1]
+    bitmap = Image.new('RGBA', (max(1,bw), max(1,bh)))
+    draw = ImageDraw.Draw(bitmap)
+    for i,(line,box) in enumerate(zip(lines,boxes)):
+        draw.text(((bw-(box[2]-box[0]))//2-box[0],i*lh-box[1]),line,font=font,
+                  fill='white',stroke_width=stroke,stroke_fill=(0,0,0,235))
+    bitmap.thumbnail((width,height),Image.Resampling.LANCZOS)
+    return bitmap
+
+
+def caption_placement(width, height, bitmap_width, bitmap_height, x=.5, y=.8):
+    """Normalized center; keep the full text inside the output frame."""
+    def axis(total, extent, value, default):
+        try: value = float(value)
+        except (TypeError, ValueError): value = default
+        if not math.isfinite(value): value = default
+        return max(0,min(total-extent,round(total*max(0.,min(1.,value))-extent/2)))
+    return axis(width,bitmap_width,x,.5),axis(height,bitmap_height,y,.8)
+
+
+def _generate_caption_png(text: str, path: str, width: int, height: int, x=.5, y=.8) -> None:
+    from PIL import Image
+    im = Image.new('RGBA', (width, height), (0, 0, 0, 0))
+    bitmap = caption_bitmap(text,width,height)
+    if bitmap is not None:
+        im.alpha_composite(bitmap,caption_placement(width,height,*bitmap.size,x,y))
+    im.save(path)
+
+
+def _atempo_filter(speed: float) -> str:
+    parts = []
+    while speed > 2:
+        parts.append('atempo=2.0')
+        speed /= 2
+    while speed < 0.5:
+        parts.append('atempo=0.5')
+        speed /= 0.5
+    parts.append('atempo=%.5f' % speed)
+    return ','.join(parts)
+
+
+def _execute(cmd: list[str], progress: Callable[[str],None]|None, cancel=None) -> None:
+    # No shell=True, so imported media paths never execute as commands.
+    # FFmpeg is quiet; polling the process keeps Cancel responsive on long renders.
+    import time
+    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as log:
+        process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=log)
+        try:
+            while process.poll() is None:
+                if cancel and cancel.is_set():
+                    process.terminate()
+                    try: process.wait(timeout=2)
+                    except subprocess.TimeoutExpired: process.kill(); process.wait()
+                    raise RuntimeError('Export cancelled.')
+                time.sleep(.10)
+            if process.returncode:
+                log.seek(0)
+                lines = log.read()[-5500:]
+                raise RuntimeError('FFmpeg failed: ' + lines)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def render(project: Project, output: str, progress: Callable[[str,int,int],None]|None = None, cancel=None) -> str:
+    if not project.clips:
+        raise ValueError('Add at least one video or image clip before exporting.')
+    if (project.width, project.height) not in {(1280,720),(1920,1080),(2560,1440),(3840,2160),(1080,1920),(1440,2560),(2160,3840)}:
+        raise ValueError('Unsupported export resolution')
+    if project.fps not in (24,30,60,120,240):
+        raise ValueError('Unsupported framerate')
+    for c in project.clips:
+        c.validate()
+    if project.music_path and not os.path.exists(project.music_path):
+        raise FileNotFoundError('Missing music: ' + project.music_path)
+    ff = get_ffmpeg()
+    output = os.path.abspath(output)
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='cazy_render_') as td:
+        parts = []
+        count = len(project.clips) + 1 + int(bool(project.music_path))
+        for i, clip in enumerate(project.clips):
+            if cancel and cancel.is_set():
+                raise RuntimeError('Export cancelled.')
+            if progress:
+                progress(f'Rendering clip {i+1}/{len(project.clips)}: {clip.label}', i, count)
+            out = os.path.join(td, f'segment_{i:04d}.mp4')
+            source_dur = clip.end - clip.start
+            final_dur = clip.duration
+            cmd = [ff, '-hide_banner', '-loglevel', 'error', '-y']
+            if clip.kind == 'image':
+                cmd += ['-loop', '1', '-framerate', str(project.fps), '-t', f'{final_dur:.6f}', '-i', clip.path]
+            else:
+                cmd += ['-ss', f'{clip.start:.6f}', '-t', f'{source_dur:.6f}', '-i', clip.path]
+            info = probe(clip.path)
+            idx = 1
+            caption_idx = None
+            if clip.caption.strip():
+                png = os.path.join(td, f'caption_{i:04d}.png')
+                _generate_caption_png(clip.caption.strip(), png, project.width, project.height, clip.caption_x, clip.caption_y)
+                caption_idx = idx
+                cmd += ['-loop','1','-framerate',str(project.fps), '-i', png]
+                idx += 1
+            audio_idx = None
+            if not info.has_audio or clip.kind == 'image':
+                audio_idx = idx
+                cmd += ['-f','lavfi','-t',f'{final_dur:.6f}', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000']
+                idx += 1
+            vf_speed = 1.0 if clip.kind == 'image' else clip.speed
+            vf = (f'[0:v]setpts=(PTS-STARTPTS)/{vf_speed:.6f},fps={project.fps},'
+                  f'scale={project.width}:{project.height}:force_original_aspect_ratio=decrease,'
+                  f'pad={project.width}:{project.height}:(ow-iw)/2:(oh-ih)/2:color=black,'
+                  f'setsar=1,format=yuv420p[vbase]')
+            if caption_idx is not None:
+                vf += f';[vbase][{caption_idx}:v]overlay=x=0:y=0:shortest=1,format=yuv420p[v]'
+            else:
+                vf += ';[vbase]null[v]'
+            if audio_idx is not None:
+                af = f'[{audio_idx}:a]atrim=duration={final_dur:.6f},asetpts=PTS-STARTPTS[a]'
+            else:
+                af = (f'[0:a]atrim=duration={source_dur:.6f},asetpts=PTS-STARTPTS,'
+                      f'{_atempo_filter(clip.speed)},volume={clip.volume:.4f},'
+                      f'aresample=48000[a]')
+            cmd += ['-filter_complex', vf+';'+af, '-map','[v]','-map','[a]',
+                    '-t', f'{final_dur:.6f}', '-r',str(project.fps),
+                    '-c:v','libx264','-preset','veryfast','-crf',str(project.crf),
+                    '-pix_fmt','yuv420p', '-c:a','aac','-b:a','192k','-ac','2','-ar','48000',
+                    '-movflags','+faststart', out]
+            _execute(cmd,None,cancel)
+            parts.append(out)
+
+        if progress:
+            progress('Joining video timeline...', len(project.clips), count)
+        joined = os.path.join(td,'joined.mp4')
+        if len(parts) == 1:
+            shutil.copy2(parts[0],joined)
+        else:
+            lst = os.path.join(td,'concat.txt')
+            with open(lst,'w',encoding='utf-8') as f:
+                for p in parts:
+                    f.write("file '"+ p.replace('\\','/').replace("'", "'\\''") + "'\n")
+            cmd = [ff,'-hide_banner','-loglevel','error','-y','-f','concat','-safe','0','-i',lst,
+                   '-c','copy',joined]
+            _execute(cmd,None,cancel)
+
+        if project.music_path:
+            if progress:
+                progress('Mixing background music...', len(project.clips)+1, count)
+            music_start = max(0.,project.music_offset)
+            # Stream loop enables a short soundtrack to cover longer edits.
+            delay = int(music_start * 1000)
+            af = (f'[1:a]volume={project.music_volume:.5f},aresample=48000,'
+                  f'adelay={delay}:all=1,atrim=duration={project.duration:.6f}[bg];'
+                  f'[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0[a]')
+            cmd = [ff,'-hide_banner','-loglevel','error','-y','-i',joined,
+                   '-stream_loop','-1','-i',project.music_path,
+                   '-filter_complex',af,'-map','0:v','-map','[a]','-c:v','copy',
+                   '-c:a','aac','-b:a','192k','-t',f'{project.duration:.6f}',
+                   '-movflags','+faststart',output]
+            _execute(cmd,None,cancel)
+        else:
+            shutil.copy2(joined, output)
+        if progress:
+            progress('Export complete',count,count)
+    return output
+
+
+"""Source matching and decode-size limits for Cazy Studio preview."""
+import math
+
+PREVIEW_QUALITIES=('Auto','720p','1080p','1440p','Native')
+PROJECT_RESOLUTIONS=('1280 × 720','1920 × 1080','2560 × 1440','3840 × 2160',
+                     '1080 × 1920','1440 × 2560','2160 × 3840')
+ALLOWED_FORMATS={(1280,720),(1920,1080),(2560,1440),(3840,2160),
+                 (1080,1920),(1440,2560),(2160,3840)}
+
+
+def parse_resolution(text: str) -> tuple[int,int]:
+    w,h=map(int,text.replace(' ','').split('×'))
+    if (w,h) not in ALLOWED_FORMATS:raise ValueError('Unsupported resolution')
+    return w,h
+
+
+def source_project_format(width: int,height: int,fps: float) -> tuple[int,int,int]:
+    if not isinstance(fps,(int,float)) or not math.isfinite(fps) or fps<=0:
+        fps=60
+    if (width,height) in ALLOWED_FORMATS:
+        out=(width,height)
+    else:
+        # Respect aspect ratio; do not stretch cinematic/portrait sources.
+        portrait=height>width
+        candidates=[r for r in ALLOWED_FORMATS if (r[1]>r[0])==portrait]
+        ratio=width/max(1,height)
+        out=min(candidates,key=lambda r:(abs(math.log((r[0]/r[1])/ratio)),
+                                         abs(math.log((r[0]*r[1])/max(1,width*height)))))
+    rate=min((24,30,60,120,240),key=lambda v:abs(v-fps))
+    return out[0],out[1],rate
+
+
+def preview_processing_bounds(quality:str,widget_width:int,widget_height:int)->tuple[int,int]:
+    if quality not in PREVIEW_QUALITIES:raise ValueError('Unsupported preview quality')
+    if quality=='Auto':return max(160,widget_width),max(90,widget_height)
+    if quality=='Native':return 7680,4320  # no intentional decode downscale
+    long_edge={'720p':1280,'1080p':1920,'1440p':2560}[quality]
+    return long_edge,long_edge  # preserve ratio; the monitor handles fit-to-window
