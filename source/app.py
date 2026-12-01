@@ -606,8 +606,8 @@ class Studio(tk.Tk):
         self.bind_all('<Control-n>',lambda e:self.new_project())
         self.bind_all('<Control-s>',lambda e:self.save_project())
         self.bind_all('<Control-e>',lambda e:self.export_dialog())
-        self.bind_all('<Control-z>',lambda e:self.undo())
-        self.bind_all('<Control-y>',lambda e:self.redo())
+        self.bind_all('<Control-z>',lambda e:self.undo() if self._keyboard_edits_allowed() else None)
+        self.bind_all('<Control-y>',lambda e:self.redo() if self._keyboard_edits_allowed() else None)
         self.bind_all('<Control-d>',lambda e:self.duplicate_clip())
         self.bind_all('<Control-l>',lambda e:self.open_quality_lab())
         self.bind_all('<Control-b>',lambda e:self.open_autodirector())
@@ -802,12 +802,15 @@ class Studio(tk.Tk):
         self.end_var=self._inspector_entry(self.inspect_content,'Trim out (s)',f'{clip.end:.3f}',2)
         self.speed_var=self._inspector_entry(self.inspect_content,'Speed',f'{clip.speed:.2f}',3)
         self.volume_var=self._inspector_entry(self.inspect_content,'Volume',f'{clip.volume:.2f}',4)
-        self._label(self.inspect_content,'Caption',9,MUTED).grid(row=5,column=0,columnspan=2,sticky='w',pady=(12,4))
+        self._label(self.inspect_content,'Caption',9,MUTED).grid(row=5,column=0,sticky='w',pady=(12,4))
+        self._button(self.inspect_content,'PASTE',self._paste_caption,small=True).grid(row=5,column=1,sticky='e',pady=(12,4))
         self.caption_box=tk.Text(self.inspect_content,height=4,bg=CARD2,fg=TEXT,insertbackground=TEXT,
                                  relief='flat',font=('Segoe UI',10),wrap='word',highlightthickness=1,
-                                 highlightbackground=BORDER)
+                                 highlightbackground=BORDER,undo=True,autoseparators=True)
+        self._bind_caption_clipboard(self.caption_box)
         self.caption_box.grid(row=6,column=0,columnspan=2,sticky='ew')
         self.caption_box.insert('1.0',clip.caption)
+        self.caption_box.edit_reset()
         self._button(self.inspect_content,'APPLY CLIP CHANGES',self.apply_inspector,True).grid(row=7,column=0,columnspan=2,sticky='ew',pady=(17,7))
         self._label(self.inspect_content,'Speed range: 0.10× – 4.00×',9,MUTED).grid(row=8,column=0,columnspan=2,sticky='w')
         self._label(self.inspect_content,'Volume: 0.00 mute, 1.00 normal',9,MUTED).grid(row=9,column=0,columnspan=2,sticky='w',pady=2)
@@ -822,6 +825,53 @@ class Studio(tk.Tk):
                 self._label(self.inspect_content,f'Source: {source_fps:.1f} FPS',9,MUTED).grid(row=15,column=0,columnspan=2,sticky='w')
             except Exception:pass
 
+
+    def _paste_caption(self,event=None):
+        box=event.widget if event is not None else self.caption_box
+        # Request Unicode explicitly when available, then use Tk's platform default.
+        try:
+            data=box.clipboard_get(type='UTF8_STRING')
+        except tk.TclError:
+            try:data=box.clipboard_get()
+            except tk.TclError:
+                self.status_var.set('Clipboard has no readable text. Copy text and try again.')
+                return 'break'
+        if not data:return 'break'
+        data=data.replace('\r\n','\n').replace('\r','\n')
+        box.focus_set()
+        box.edit_separator()
+        if box.tag_ranges('sel'):box.delete('sel.first','sel.last')
+        box.insert('insert',data)
+        box.edit_separator()
+        box.see('insert')
+        self.status_var.set('Caption pasted. Click Apply Clip Changes to update preview.')
+        return 'break'
+
+    def _caption_keypress(self,event):
+        # Physical V also works with an Arabic keyboard layout on Windows.
+        if event.keysym.lower()=='v' or (os.name=='nt' and event.keycode==86):
+            return self._paste_caption(event)
+
+    def _caption_context_menu(self,event):
+        box=event.widget
+        box.focus_set()
+        menu=tk.Menu(box,tearoff=False)
+        menu.add_command(label='Cut',command=lambda:box.event_generate('<<Cut>>'))
+        menu.add_command(label='Copy',command=lambda:box.event_generate('<<Copy>>'))
+        menu.add_command(label='Paste',command=lambda:self._paste_caption())
+        menu.add_separator()
+        menu.add_command(label='Select all',command=lambda:box.tag_add('sel','1.0','end-1c'))
+        try:menu.tk_popup(event.x_root,event.y_root)
+        finally:
+            menu.grab_release()
+            menu.destroy()
+        return 'break'
+
+    def _bind_caption_clipboard(self,box):
+        for sequence in ('<Control-v>','<Control-V>','<Shift-Insert>','<<Paste>>'):
+            box.bind(sequence,self._paste_caption)
+        box.bind('<Control-KeyPress>',self._caption_keypress)
+        box.bind('<Button-3>',self._caption_context_menu)
 
     def _music_segments(self):
         segments=getattr(self.project,'_cazy_music_segments',None)

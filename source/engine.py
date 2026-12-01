@@ -3,6 +3,8 @@ Designed for Windows Python 3.11; can be unit-tested independently of the GUI.
 """
 from __future__ import annotations
 import copy
+from functools import lru_cache
+import unicodedata
 import json
 import math
 import os
@@ -217,45 +219,111 @@ def fmt_time(t: float) -> str:
     return f'{int(t//60):02d}:{t%60:05.2f}'
 
 
-def caption_bitmap(text: str, width: int, height: int):
+def _caption_direction(text):
+    for char in text:
+        kind=unicodedata.bidirectional(char)
+        if kind in ('R','AL'):return 'rtl'
+        if kind=='L':return 'ltr'
+    return 'ltr'
+
+
+@lru_cache(maxsize=1)
+def _caption_icu():
+    """Use system ICU (built into modern Windows 10/11)."""
+    import ctypes as c
+    from ctypes.util import find_library
+    if os.name=='nt':
+        lib=c.CDLL('icu.dll',winmode=0x800)
+        suffix=''
+    else:
+        name=find_library('icuuc')
+        if not name:raise RuntimeError('System ICU is unavailable')
+        lib=c.CDLL(name)
+        m=re.search(r'\.(\d+)(?:\.|$)',name)
+        suffix='_'+m.group(1) if m else ''
+    p16=c.POINTER(c.c_uint16);p32=c.POINTER(c.c_int32)
+    def fn(name,restype,*args):
+        f=getattr(lib,name+suffix);f.restype=restype;f.argtypes=args;return f
+    return (fn('ubidi_open',c.c_void_p),
+            fn('ubidi_close',None,c.c_void_p),
+            fn('ubidi_setPara',None,c.c_void_p,p16,c.c_int32,c.c_uint8,c.c_void_p,p32),
+            fn('ubidi_writeReordered',c.c_int32,c.c_void_p,p16,c.c_int32,c.c_uint16,p32),
+            fn('u_shapeArabic',c.c_int32,p16,c.c_int32,p16,c.c_int32,c.c_uint32,p32))
+
+
+@lru_cache(maxsize=256)
+def _caption_visual_text(text,direction):
+    """Shape and reorder Unicode only for fonts without native RAQM."""
+    import ctypes as c
+    if not text:return text
+    op,close,setpara,reorder,shape=_caption_icu()
+    raw=text.encode('utf-16-le');n=len(raw)//2;cap=n*4+16
+    source=(c.c_uint16*n).from_buffer_copy(raw)
+    out=(c.c_uint16*cap)();shaped=(c.c_uint16*cap)()
+    err=c.c_int32(0);handle=op()
+    if not handle:raise RuntimeError('Cannot initialize Unicode bidi layout')
+    try:
+        setpara(handle,source,n,1 if direction=='rtl' else 0,None,c.byref(err))
+        if err.value>0:raise RuntimeError(f'Unicode bidi layout failed: {err.value}')
+        count=reorder(handle,out,cap,1|2|8,c.byref(err))
+        if err.value>0:raise RuntimeError(f'Unicode bidi reordering failed: {err.value}')
+        length=shape(out,count,shaped,cap,4|8,c.byref(err))
+        if err.value>0:raise RuntimeError(f'Unicode Arabic shaping failed: {err.value}')
+        return c.string_at(shaped,length*2).decode('utf-16-le')
+    finally:close(handle)
+
+
+def _caption_line(text,direction,native):
+    if native:return text,{'direction':direction}
+    if direction=='rtl' or any(unicodedata.bidirectional(ch) in ('R','AL','AN','RLE','RLO','RLI') for ch in text):
+        return _caption_visual_text(text,direction),{}
+    return text,{}
+
+
+def caption_bitmap(text: str, width: int, height: int, *, force_basic=False):
     """Tight RGBA caption bitmap shared by preview and export."""
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, features
     fontpath = next((p for p in [
         os.path.join(os.environ.get('WINDIR', ''), 'Fonts', 'arialbd.ttf'),
         'C:/Windows/Fonts/arialbd.ttf',
         '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
     ] if os.path.exists(p)), None)
     size = max(20, round(width / 31))
+    native=not force_basic and features.check_feature('raqm')
+    layout=ImageFont.Layout.RAQM if native else ImageFont.Layout.BASIC
     try:
-        font = ImageFont.truetype(fontpath, size) if fontpath else ImageFont.load_default()
+        font=ImageFont.truetype(fontpath,size,layout_engine=layout) if fontpath else ImageFont.load_default()
     except OSError:
-        font = ImageFont.load_default()
+        font=ImageFont.load_default()
+    native=bool(native and getattr(font,'layout_engine',None)==ImageFont.Layout.RAQM)
     stroke = max(1, size // 12)
     draw = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     lines = []
     for paragraph in text.splitlines()[:4]:
+        direction=_caption_direction(paragraph)
         chunk = ''
         for word in paragraph.split():
             trial = (chunk + ' ' + word).strip()
-            if chunk and draw.textlength(trial, font=font) > width * .83:
-                lines.append(chunk)
+            display,opts=_caption_line(trial,direction,native)
+            if chunk and draw.textlength(display,font=font,**opts) > width * .83:
+                lines.append(_caption_line(chunk,direction,native))
                 chunk = word
             else:
                 chunk = trial
         if chunk:
-            lines.append(chunk)
+            lines.append(_caption_line(chunk,direction,native))
     lines = lines[:4]
     if not lines:
         return None
-    boxes = [draw.textbbox((0, 0), line, font=font, stroke_width=stroke) for line in lines]
+    boxes = [draw.textbbox((0,0),line,font=font,stroke_width=stroke,**opts) for line,opts in lines]
     bw = max(b[2]-b[0] for b in boxes)
     lh = max(round(size*1.3), max(b[3]-b[1] for b in boxes))
     bh = (len(lines)-1)*lh + boxes[-1][3]-boxes[-1][1]
     bitmap = Image.new('RGBA', (max(1,bw), max(1,bh)))
     draw = ImageDraw.Draw(bitmap)
-    for i,(line,box) in enumerate(zip(lines,boxes)):
+    for i,((line,opts),box) in enumerate(zip(lines,boxes)):
         draw.text(((bw-(box[2]-box[0]))//2-box[0],i*lh-box[1]),line,font=font,
-                  fill='white',stroke_width=stroke,stroke_fill=(0,0,0,235))
+                  fill='white',stroke_width=stroke,stroke_fill=(0,0,0,235),**opts)
     bitmap.thumbnail((width,height),Image.Resampling.LANCZOS)
     return bitmap
 
