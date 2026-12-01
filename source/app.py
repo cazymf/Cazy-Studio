@@ -855,16 +855,16 @@ class Studio(tk.Tk):
     def _caption_context_menu(self,event):
         box=event.widget
         box.focus_set()
-        menu=tk.Menu(box,tearoff=False)
-        menu.add_command(label='Cut',command=lambda:box.event_generate('<<Cut>>'))
-        menu.add_command(label='Copy',command=lambda:box.event_generate('<<Copy>>'))
-        menu.add_command(label='Paste',command=lambda:self._paste_caption())
-        menu.add_separator()
-        menu.add_command(label='Select all',command=lambda:box.tag_add('sel','1.0','end-1c'))
+        menu=getattr(box,'_caption_menu',None)
+        if menu is None:
+            menu=box._caption_menu=tk.Menu(box,tearoff=False)
+            menu.add_command(label='Cut',command=lambda:box.event_generate('<<Cut>>'))
+            menu.add_command(label='Copy',command=lambda:box.event_generate('<<Copy>>'))
+            menu.add_command(label='Paste',command=lambda:self._paste_caption())
+            menu.add_separator()
+            menu.add_command(label='Select all',command=lambda:box.tag_add('sel','1.0','end-1c'))
         try:menu.tk_popup(event.x_root,event.y_root)
-        finally:
-            menu.grab_release()
-            menu.destroy()
+        finally:menu.grab_release()
         return 'break'
 
     def _bind_caption_clipboard(self,box):
