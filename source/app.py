@@ -105,6 +105,7 @@ class Studio(tk.Tk):
         self.res_var = tk.StringVar(value='1280 × 720')
         self.fps_var = tk.StringVar(value='30')
         self.quality_var = tk.StringVar(value='High')
+        self.template_var=tk.StringVar(value='')
         self.undo_stack = []
         self.redo_stack = []
         self.jobs = queue.Queue()
@@ -162,6 +163,11 @@ class Studio(tk.Tk):
         editmenu.add_command(label='Remove Selected           Delete', command=self.remove_clip)
         menu.add_cascade(label='File', menu=filemenu)
         menu.add_cascade(label='Edit', menu=editmenu)
+        templates=tk.Menu(menu,tearoff=0)
+        templates.add_command(label='Save Current Setup as Template...',command=self.save_editor_template)
+        templates.add_command(label='Apply Selected Template',command=self.apply_editor_template)
+        templates.add_command(label='Delete Selected Template...',command=self.delete_editor_template)
+        menu.add_cascade(label='Templates',menu=templates)
         self.config(menu=menu)
 
     def _button(self, parent, label, cmd, primary=False, width=None, small=False):
@@ -212,6 +218,15 @@ class Studio(tk.Tk):
 
         self._label(self.media_panel,'MEDIA LIBRARY',11,ACCENT2,True).pack(anchor='w',padx=14,pady=(16,11))
         self._label(self.media_panel,'Import videos, images and audio.',9,MUTED).pack(anchor='w',padx=14)
+        template_panel=tk.Frame(self.media_panel,bg=CARD2,padx=8,pady=6)
+        template_panel.pack(fill='x',padx=12,pady=(8,0))
+        self._label(template_panel,'EDITING TEMPLATES',9,ACCENT2,True,bg=CARD2).pack(anchor='w')
+        self.template_combo=ttk.Combobox(template_panel,state='readonly',textvariable=self.template_var,width=14)
+        self.template_combo.pack(fill='x',pady=(4,4))
+        actions=tk.Frame(template_panel,bg=CARD2);actions.pack(fill='x')
+        self._button(actions,'APPLY',self.apply_editor_template,True,small=True).pack(side='left',fill='x',expand=True,padx=(0,3))
+        self._button(actions,'SAVE AS',self.save_editor_template,small=True).pack(side='left',fill='x',expand=True)
+        self._reload_editor_templates()
         mf=tk.Frame(self.media_panel,bg=CARD)
         mf.pack(fill='x',padx=12,pady=12)
         self._button(mf,'+ Files',self.import_media,small=True).pack(side='left',padx=(0,5))
@@ -330,6 +345,89 @@ class Studio(tk.Tk):
         self.status_label=tk.Label(footer,textvariable=self.status_var,bg=BG,fg=MUTED,font=('Segoe UI',9),anchor='w')
         self.status_label.pack(side='left',fill='x',expand=True)
         self._label(footer,'QUALITY LAB  •  SOURCE MATCHING  •  HIGH-FPS MONITOR  •  S TO SPLIT',8,MUTED,bg=BG).pack(side='right')
+
+    def _template_path(self):
+        return self._workspace_path().with_name('editor_templates.json')
+
+    def _reload_editor_templates(self):
+        try:self._editor_templates=engine.template_read_library(self._template_path())
+        except Exception as exc:
+            self._editor_templates={}
+            self.status_var.set('Cannot read editing templates: '+str(exc))
+        names=sorted(self._editor_templates,key=str.casefold)
+        self.template_combo.configure(values=names)
+        if self.template_var.get() not in names:self.template_var.set(names[0] if names else '')
+
+    def save_editor_template(self):
+        if self.exporting:return
+        if self.active_section!='editor':self.show_editor()
+        dialog=tk.Toplevel(self)
+        dialog.title('Save editing template')
+        dialog.configure(bg=CARD);dialog.geometry('470x440');dialog.transient(self);dialog.grab_set()
+        self._label(dialog,'SAVE YOUR CURRENT EDITING SETUP',13,ACCENT2,True).pack(anchor='w',padx=20,pady=(16,8))
+        self._label(dialog,'Template name',10,MUTED).pack(anchor='w',padx=20)
+        name=tk.StringVar(value=self.template_var.get() or 'My TikTok Template')
+        ttk.Entry(dialog,textvariable=name).pack(fill='x',padx=20,pady=(3,8))
+        clip=self.project.clips[self.selected] if 0<=self.selected<len(self.project.clips) else self.project.clip_at(self.playhead)[1]
+        self._label(dialog,f'{self.project.width} × {self.project.height}  |  {self.project.fps} FPS  |  {len(getattr(self.project,"_cazy_visual_fx",[]))} effects',10,TEXT).pack(anchor='w',padx=20,pady=(0,6))
+        pipeline=tk.StringVar(value=self.project.render_pipeline)
+        sampling=tk.StringVar(value=self.project.render_sampling)
+        quality=tk.StringVar(value=self.project.render_quality)
+        for title,var,values in (('Render pipeline',pipeline,engine.TEMPLATE_PIPELINES),
+                                 ('Render quality',quality,tuple(engine.TEMPLATE_QUALITIES)),
+                                 ('AI sampling',sampling,engine.TEMPLATE_SAMPLING)):
+            self._label(dialog,title,9,MUTED).pack(anchor='w',padx=20)
+            ttk.Combobox(dialog,state='readonly',textvariable=var,values=values,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,7))
+        include=tk.BooleanVar(value=False)
+        tk.Checkbutton(dialog,text='Include actual caption wording (optional)',variable=include,bg=CARD,fg=TEXT,selectcolor=CARD2,activebackground=CARD,activeforeground=TEXT).pack(anchor='w',padx=20,pady=(3,3))
+        tk.Label(dialog,text='Saves the selected clip’s framing and caption style for all clips. Apply any pending inspector changes first. Media, trims and music are not copied.',bg=CARD,fg=MUTED,wraplength=425,justify='left').pack(anchor='w',padx=20,pady=(2,7))
+        def save():
+            key=name.get().strip()
+            if not key or len(key)>100:
+                messagebox.showerror('Template','Enter a template name (1–100 characters).',parent=dialog);return
+            try:
+                library=engine.template_read_library(self._template_path())
+                if key in library and not messagebox.askyesno('Replace template',f'Replace "{key}"?',parent=dialog):return
+                settings=engine.template_capture(self.project,clip,include.get())
+                settings['render']={'pipeline':pipeline.get(),'quality':quality.get(),'sampling':sampling.get()}
+                settings['effects']=quality_engine.visual_fx_validate(settings['effects'])
+                library[key]=engine.template_validate(settings)
+                engine.template_write_library(self._template_path(),library)
+                self._reload_editor_templates();self.template_var.set(key)
+                self.status_var.set('Saved editing template: '+key)
+                dialog.destroy()
+            except Exception as exc:messagebox.showerror('Save template',str(exc),parent=dialog)
+        self._button(dialog,'SAVE TEMPLATE',save,True).pack(fill='x',padx=20,pady=6)
+
+    def apply_editor_template(self):
+        if self.exporting:return
+        key=self.template_var.get()
+        if not key:
+            messagebox.showinfo('Editing templates','Save a template first.');return
+        try:
+            data=engine.template_validate(engine.template_read_library(self._template_path())[key])
+            data['effects']=quality_engine.visual_fx_validate(data['effects'])
+            if self.active_section!='editor':self.show_editor()
+            self._snapshot()
+            engine.template_apply(self.project,key,data)
+            self._canvas_edit=self.project.canvas_mode=='blur'
+            self._monitor_selection='frame' if self._canvas_edit else 'text'
+            self._refresh_all()
+            self.status_var.set('Applied template: '+key+' — existing and future clips. Ctrl+Z to undo.')
+        except Exception as exc:messagebox.showerror('Apply template',str(exc))
+
+    def delete_editor_template(self):
+        if self.exporting:return
+        key=self.template_var.get()
+        if not key:return
+        if not messagebox.askyesno('Delete template',f'Delete "{key}" from your template library? Existing projects are unchanged.'):return
+        try:
+            library=engine.template_read_library(self._template_path())
+            library.pop(key,None)
+            engine.template_write_library(self._template_path(),library)
+            self._reload_editor_templates()
+            self.status_var.set('Deleted template: '+key)
+        except Exception as exc:messagebox.showerror('Delete template',str(exc))
 
     def _workspace_path(self):
         return Path(os.environ.get('LOCALAPPDATA') or Path.home()/'.cazy_studio')/'CazyStudio'/'workspace.json'
@@ -657,6 +755,9 @@ class Studio(tk.Tk):
         self.dim_label.configure(text=f'PROJECT {self.project.width} × {self.project.height}  •  {self.project.fps} FPS')
         self.res_var.set(f'{self.project.width} × {self.project.height}')
         self.fps_var.set(str(self.project.fps))
+        self.quality_var.set(self.project.render_quality)
+        if self.project.template_name and self.project.template_name in getattr(self,'_editor_templates',{}):
+            self.template_var.set(self.project.template_name)
         self.music_status.configure(text=Path(self.project.music_path).name[:27] if self.project.music_path else 'No background audio')
         self._draw_timeline()
         self._show_inspector()
@@ -709,8 +810,9 @@ class Studio(tk.Tk):
             self._snapshot()
             clip=engine.Clip(path,info.kind,0,info.duration if info.kind=='video' else 5)
             first_clip=not self.project.clips
+            engine.template_apply_clip(clip,self.project.template_clip_defaults)
             self.project.clips.append(clip)
-            if first_clip and info.kind=='video':
+            if first_clip and info.kind=='video' and not self.project.template_name:
                 w,h,fps=preview_tools.source_project_format(info.width,info.height,info.fps)
                 if self.project.canvas_mode!='blur':
                     self.project.width,self.project.height=w,h
@@ -2089,24 +2191,27 @@ class Studio(tk.Tk):
         dialog=tk.Toplevel(self)
         dialog.title(f'Cazy Studio v{APP_VERSION} — GPU / AI Export')
         dialog.configure(bg=CARD)
-        dialog.geometry('520x600')
+        dialog.geometry('520x655')
         dialog.resizable(False,False)
         dialog.transient(self)
         dialog.grab_set()
         self._label(dialog,'EXPORT YOUR EDIT',15,ACCENT2,True).pack(anchor='w',padx=20,pady=(20,14))
         self._label(dialog,'Resolution',10,MUTED).pack(anchor='w',padx=20)
-        resolution=ttk.Combobox(dialog,state='readonly',values=['1280 × 720','1920 × 1080','2560 × 1440','3840 × 2160','1080 × 1920','1440 × 2560','2160 × 3840'],textvariable=self.res_var,style='Field.TCombobox')
+        export_res=tk.StringVar(value=f'{self.project.width} × {self.project.height}')
+        export_fps=tk.StringVar(value=str(self.project.fps))
+        export_quality=tk.StringVar(value=self.project.render_quality)
+        resolution=ttk.Combobox(dialog,state='readonly',values=['1280 × 720','1920 × 1080','2560 × 1440','3840 × 2160','1080 × 1920','1440 × 2560','2160 × 3840'],textvariable=export_res,style='Field.TCombobox')
         resolution.pack(fill='x',padx=20,pady=(3,11))
         self._label(dialog,'Frame rate',10,MUTED).pack(anchor='w',padx=20)
-        ttk.Combobox(dialog,state='readonly',values=['24','30','60','120','240'],textvariable=self.fps_var,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,11))
+        ttk.Combobox(dialog,state='readonly',values=['24','30','60','120','240'],textvariable=export_fps,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,11))
         self._label(dialog,'Quality',10,MUTED).pack(anchor='w',padx=20)
-        ttk.Combobox(dialog,state='readonly',values=['High','Balanced','Smaller File'],textvariable=self.quality_var,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,14))
+        ttk.Combobox(dialog,state='readonly',values=['High','Balanced','Smaller File'],textvariable=export_quality,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,14))
         self._label(dialog,'Editor processing pipeline',10,ACCENT2,True).pack(anchor='w',padx=20)
-        pipeline=tk.StringVar(value='NVIDIA Fast')
+        pipeline=tk.StringVar(value=self.project.render_pipeline)
         ttk.Combobox(dialog,state='readonly',values=_EDITOR_RENDER_MODES,
             textvariable=pipeline,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,8))
         self._label(dialog,'AI sampling (only applies to neural upscaling)',9,MUTED).pack(anchor='w',padx=20)
-        ai_sampling=tk.StringVar(value='Every output frame')
+        ai_sampling=tk.StringVar(value=self.project.render_sampling)
         ttk.Combobox(dialog,state='readonly',values=('Fast (30 FPS)','Balanced (60 FPS)','Every output frame'),
             textvariable=ai_sampling,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,8))
         tk.Label(dialog,text='NVIDIA Fast uses CUDA decode/scale where compatible, NVENC, and CPU fallback. AI modes require the existing RIFE / Real-ESRGAN addons. Captions retain the original renderer.',
@@ -2120,15 +2225,26 @@ class Studio(tk.Tk):
                 messagebox.showinfo('AI Addons','Use Quality Lab > AI Addons Setup / Repair.',parent=dialog)
         self._button(dialog,'AI ADDONS SETUP',setup_ai,small=True).pack(anchor='w',padx=20,pady=(0,7))
         self._label(dialog,f'Estimated output duration: {engine.fmt_time(self.project.duration)}',9,MUTED).pack(anchor='w',padx=20,pady=(0,11))
+        def store_render_settings():
+            self._snapshot()
+            self.project.width,self.project.height=preview_tools.parse_resolution(export_res.get())
+            self.project.fps=int(export_fps.get())
+            self.project.render_quality=export_quality.get()
+            self.project.crf=engine.TEMPLATE_QUALITIES[export_quality.get()]
+            self.project.render_pipeline=pipeline.get()
+            self.project.render_sampling=ai_sampling.get()
+            self._refresh_all()
+        def save_settings():
+            store_render_settings()
+            dialog.destroy()
+            self.status_var.set('Export settings saved. Use Templates > Save Current Setup as Template to reuse them.')
+        self._button(dialog,'SAVE SETTINGS WITHOUT EXPORT',save_settings,small=True).pack(fill='x',padx=20,pady=(0,4))
         def go():
             dest=filedialog.asksaveasfilename(parent=dialog,title='Export to MP4',defaultextension='.mp4',
                 initialfile=Path(self.project_file).stem.replace('.cazy','')+'.mp4' if self.project_file else 'Cazy_Studio_Edit.mp4',
                 filetypes=[('MP4 video','*.mp4')])
             if not dest:return
-            w,h=map(int,self.res_var.get().replace(' ','').split('×'))
-            self.project.width,self.project.height=w,h
-            self.project.fps=int(self.fps_var.get())
-            self.project.crf={'High':19,'Balanced':23,'Smaller File':27}[self.quality_var.get()]
+            store_render_settings()
             dialog.destroy()
             self._start_export(dest,pipeline.get(),ai_sampling.get())
         self._button(dialog,'EXPORT MP4',go,True).pack(fill='x',padx=20,pady=5)

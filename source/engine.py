@@ -162,6 +162,11 @@ class Project:
     canvas_mode: str = 'black'
     canvas_blur: float = 50.0
     canvas_brightness: float = 85.0
+    render_pipeline: str = 'NVIDIA Fast'
+    render_sampling: str = 'Every output frame'
+    render_quality: str = 'High'
+    template_clip_defaults: dict = field(default_factory=dict)
+    template_name: str = ''
 
     @property
     def duration(self) -> float:
@@ -191,6 +196,94 @@ class Project:
         return cls(clips=clips, **fields)
 
 
+TEMPLATE_QUALITIES={'High':19,'Balanced':23,'Smaller File':27}
+TEMPLATE_PIPELINES=('NVIDIA Fast','AI Anime (Real-ESRGAN)','AI General (Real-ESRGAN)',
+                    'RIFE AI + Anime','Standard editor')
+TEMPLATE_SAMPLING=('Fast (30 FPS)','Balanced (60 FPS)','Every output frame')
+TEMPLATE_STYLE_FIELDS=('caption_x','caption_y','caption_scale','foreground_scale','foreground_x','foreground_y')
+
+
+def template_capture(project,clip=None,include_caption=False):
+    defaults=Clip('','image')
+    style={key:getattr(clip,key) if clip is not None else project.template_clip_defaults.get(key,getattr(defaults,key))
+           for key in TEMPLATE_STYLE_FIELDS}
+    if include_caption:
+        style['caption']=clip.caption if clip is not None else project.template_clip_defaults.get('caption','')
+    return template_validate({'version':1,
+        'format':{'width':project.width,'height':project.height,'fps':project.fps},
+        'canvas':{'mode':project.canvas_mode,'blur':project.canvas_blur,'brightness':project.canvas_brightness},
+        'render':{'pipeline':project.render_pipeline,'sampling':project.render_sampling,'quality':project.render_quality},
+        'style':style,'effects':copy.deepcopy(getattr(project,'_cazy_visual_fx',[]))})
+
+
+def template_validate(raw):
+    if not isinstance(raw,dict) or raw.get('version')!=1:raise ValueError('Unsupported template format.')
+    f,c,r,s=(raw.get(k,{}) for k in ('format','canvas','render','style'))
+    if not all(isinstance(x,dict) for x in (f,c,r,s)):raise ValueError('Invalid template settings.')
+    w,h,fps=f.get('width'),f.get('height'),f.get('fps')
+    if (w,h) not in {(1280,720),(1920,1080),(2560,1440),(3840,2160),(1080,1920),(1440,2560),(2160,3840)} or fps not in (24,30,60,120,240):
+        raise ValueError('Unsupported template resolution or FPS.')
+    if c.get('mode') not in ('black','blur'):raise ValueError('Invalid canvas mode.')
+    if r.get('pipeline') not in TEMPLATE_PIPELINES or r.get('sampling') not in TEMPLATE_SAMPLING or r.get('quality') not in TEMPLATE_QUALITIES:
+        raise ValueError('Invalid render settings.')
+    def number(value,lo,hi):
+        value=float(value)
+        if not math.isfinite(value) or not lo<=value<=hi:raise ValueError('Invalid template numeric setting.')
+        return value
+    defaults=Clip('','image')
+    style={key:number(s.get(key,getattr(defaults,key)),.25 if key.endswith('_scale') else 0,4 if key.endswith('_scale') else 1) for key in TEMPLATE_STYLE_FIELDS}
+    if 'caption' in s:
+        if not isinstance(s['caption'],str):raise ValueError('Invalid template caption.')
+        style['caption']=s['caption']
+    effects=raw.get('effects',[])
+    if not isinstance(effects,list) or len(effects)>24 or not all(isinstance(x,dict) for x in effects):
+        raise ValueError('Invalid template effects.')
+    return {'version':1,'format':{'width':int(w),'height':int(h),'fps':int(fps)},
+            'canvas':{'mode':c['mode'],'blur':number(c.get('blur',50),0,100),'brightness':number(c.get('brightness',85),0,150)},
+            'render':{key:r[key] for key in ('pipeline','sampling','quality')},
+            'style':style,'effects':copy.deepcopy(effects)}
+
+
+def template_apply_clip(clip,style):
+    for key in TEMPLATE_STYLE_FIELDS:
+        if key in style:setattr(clip,key,style[key])
+    if 'caption' in style:clip.caption=style['caption']
+
+
+def template_apply(project,name,raw):
+    data=template_validate(raw)
+    f,c,r=data['format'],data['canvas'],data['render']
+    project.width,project.height,project.fps=f['width'],f['height'],f['fps']
+    project.canvas_mode,project.canvas_blur,project.canvas_brightness=c['mode'],c['blur'],c['brightness']
+    project.render_pipeline,project.render_sampling,project.render_quality=r['pipeline'],r['sampling'],r['quality']
+    project.crf=TEMPLATE_QUALITIES[project.render_quality]
+    project._cazy_visual_fx=copy.deepcopy(data['effects'])
+    project.template_clip_defaults=copy.deepcopy(data['style'])
+    project.template_name=str(name)
+    for clip in project.clips:template_apply_clip(clip,project.template_clip_defaults)
+
+
+def template_read_library(path):
+    path=Path(path)
+    if not path.exists():return {}
+    data=json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data,dict) or data.get('version')!=1 or not isinstance(data.get('templates'),dict):
+        raise ValueError('Invalid template library.')
+    return {name:template_validate(item) for name,item in data['templates'].items()}
+
+
+def template_write_library(path,library):
+    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    data={'version':1,'templates':{name:template_validate(item) for name,item in library.items()}}
+    # Never truncate the live library before a successful write.
+    fd,tmp=tempfile.mkstemp(prefix='templates-',suffix='.tmp',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as f:json.dump(data,f,ensure_ascii=False,indent=2)
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
 def add_media(project: Project, path: str) -> Clip:
     info = probe(path)
     if info.kind == 'audio':
@@ -200,6 +293,7 @@ def add_media(project: Project, path: str) -> Clip:
     if end < .1:
         raise ValueError('Could not determine the video length.')
     new_clip = Clip(path=os.path.abspath(path), kind=info.kind, start=0, end=end)
+    template_apply_clip(new_clip,project.template_clip_defaults)
     project.clips.append(new_clip)
     return new_clip
 

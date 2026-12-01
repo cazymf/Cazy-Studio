@@ -1,0 +1,93 @@
+name: Publish Cazy Studio v0.4.23 Editing Templates
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-editor-templates-0423.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-editor-templates-0423
+  cancel-in-progress: true
+jobs:
+  windows-rtl:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install Pillow
+      - run: python tests/test_arabic_rtl_0419.py -v
+      - run: python tests/test_caption_resize_0420.py -v
+      - run: python tests/test_auto_fill_0421.py -v
+      - run: python tests/test_editor_templates_0423.py -v
+  publish:
+    needs: windows-rtl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-tk xvfb ffmpeg fonts-dejavu-core libicu-dev
+          python -m pip install Pillow
+      - name: Verify drag, serialization and actual MP4 pixels
+        run: |
+          python -m compileall -q source tests
+          xvfb-run -a python tests/test_arabic_rtl_0419.py -v
+          xvfb-run -a python tests/test_caption_drag_0418.py -v
+          xvfb-run -a python tests/test_caption_resize_0420.py -v
+          python tests/test_auto_fill_0421.py -v
+          python tests/test_editor_templates_0423.py -v
+          python -m unittest discover -s tests -p 'test_visual_fx_0413.py' -v
+      - name: Build update and verify previous updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p release/base release/stage release/out
+          gh release download v0.4.22 --repo "$GITHUB_REPOSITORY" --pattern 'Cazy_Studio_v0_4_22_Update.zip' --dir release/base
+          cp source/app.py source/engine.py source/quality_engine.py source/quality_ui.py source/update_core.py source/version.py release/stage/
+          PYTHONPATH=source python - <<'PY'
+          import importlib.util, tempfile, zipfile
+          from pathlib import Path
+          import update_core
+          root=Path('release')
+          archive=root/'out/Cazy_Studio_v0_4_23_Update.zip'
+          assert update_core.APP_VERSION=='0.4.23'
+          manifest=update_core.build_update_zip(root/'stage',archive,'0.4.23')
+          assert set(manifest['files'])=={'app.py','engine.py','quality_engine.py','quality_ui.py','update_core.py','version.py'}
+          previous=root/'base/Cazy_Studio_v0_4_22_Update.zip'
+          with tempfile.TemporaryDirectory() as temp:
+              folder=Path(temp)
+              legacy_file=folder/'legacy.py'
+              with zipfile.ZipFile(previous) as z:
+                  legacy_file.write_bytes(z.read('update_core.py'))
+              spec=importlib.util.spec_from_file_location('legacy_updater',legacy_file)
+              legacy=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(legacy)
+              legacy.inspect_update_zip(archive,'0.4.23')
+              installed=folder/'installation'
+              installed.mkdir()
+              with zipfile.ZipFile(previous) as z:
+                  for name in legacy.inspect_update_zip(previous,'0.4.22')['files']:
+                      (installed/name).write_bytes(z.read(name))
+              sentinel=installed/'recording.mp4'
+              sentinel.write_bytes(b'preserve-user-files')
+              legacy.apply_update_zip(archive,installed,'0.4.23')
+              for name in manifest['files']:
+                  assert (installed/name).read_bytes()==(root/'stage'/name).read_bytes()
+              assert sentinel.read_bytes()==b'preserve-user-files'
+              legacy.rollback_latest(installed)
+              assert (installed/'version.py').read_text().strip()=="APP_VERSION = '0.4.22'"
+              assert sentinel.read_bytes()==b'preserve-user-files'
+          PY
+      - name: Publish verified update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.4.23 release/out/Cazy_Studio_v0_4_23_Update.zip \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'Cazy Studio v0.4.23 — Editing Templates' \
+            --notes 'Reusable named editor templates capture canvas, foreground framing, caption style, Visual FX and export settings. Apply in one click to existing and newly imported clips. Optional caption wording, local library persistence, and project undo. Existing media and trims are preserved.' --latest
