@@ -1,4 +1,5 @@
 import ast
+import os
 import copy
 import subprocess
 import sys
@@ -49,7 +50,7 @@ class CaptionTests(unittest.TestCase):
         studio=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Studio')
         methods=[n for n in studio.body if isinstance(n,ast.FunctionDef) and
                  (n.name.startswith('_caption_') or n.name in ('_display_monitor_frame','_paint_caption_monitor'))]
-        ns=dict(engine=engine,Image=Image,ImageDraw=ImageDraw,ImageTk=ImageTk,ACCENT2='#5abacb')
+        ns=dict(engine=engine,Image=Image,ImageDraw=ImageDraw,ImageTk=ImageTk,ACCENT2='#5abacb',os=os,tk=tk)
         exec(compile(ast.Module(body=methods,type_ignores=[]),'app_methods','exec'),ns)
         root=tk.Tk()
         try:

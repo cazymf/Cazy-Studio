@@ -87,6 +87,7 @@ class Studio(tk.Tk):
         self._caption_monitor = None
         self._caption_hit = None
         self._caption_drag = None
+        self._caption_resize = None
         self._caption_cache = None
         self._pending_resize = None
         self.quality_lab_window = None
@@ -812,8 +813,10 @@ class Studio(tk.Tk):
         self.caption_box.insert('1.0',clip.caption)
         self.caption_box.edit_reset()
         self._button(self.inspect_content,'APPLY CLIP CHANGES',self.apply_inspector,True).grid(row=7,column=0,columnspan=2,sticky='ew',pady=(17,7))
-        self._label(self.inspect_content,'Speed range: 0.10× – 4.00×',9,MUTED).grid(row=8,column=0,columnspan=2,sticky='w')
-        self._label(self.inspect_content,'Volume: 0.00 mute, 1.00 normal',9,MUTED).grid(row=9,column=0,columnspan=2,sticky='w',pady=2)
+        self._label(self.inspect_content,'Text size (%)',9,MUTED).grid(row=8,column=0,sticky='w',pady=4)
+        self.caption_size_var=tk.StringVar(value=f'{engine.caption_scale_value(clip.caption_scale)*100:g}')
+        ttk.Spinbox(self.inspect_content,from_=25,to=400,increment=10,width=8,textvariable=self.caption_size_var).grid(row=8,column=1,sticky='e',pady=4)
+        self._label(self.inspect_content,'Drag text to move; drag a corner to resize.',9,MUTED).grid(row=9,column=0,columnspan=2,sticky='w',pady=2)
         ttk.Separator(self.inspect_content,orient='horizontal').grid(row=10,column=0,columnspan=2,sticky='ew',pady=22)
         self._label(self.inspect_content,'TIMELINE CLIP',9,ACCENT2,True).grid(row=11,column=0,columnspan=2,sticky='w')
         self._label(self.inspect_content,f'Duration: {engine.fmt_time(clip.duration)}',10,MUTED).grid(row=12,column=0,columnspan=2,sticky='w',pady=6)
@@ -960,6 +963,9 @@ class Studio(tk.Tk):
             trial=copy.deepcopy(c)
             trial.start,trial.end,trial.speed,trial.volume=start,end,speed,vol
             trial.caption=self.caption_box.get('1.0','end-1c').strip()
+            size=float(self.caption_size_var.get())
+            if not 25<=size<=400:raise ValueError('Text size must be between 25% and 400%.')
+            trial.caption_scale=size/100
             trial.validate()
             self._snapshot()
             self.project.clips[self.selected]=trial
@@ -1462,7 +1468,7 @@ class Studio(tk.Tk):
         if key!=self._fx_preview_key:
             self._fx_preview_key=key;self._invalidate_monitor_fx()
         if self._caption_monitor is not None and self._caption_monitor[0] is not clip:
-            self._caption_monitor=self._caption_hit=self._caption_drag=None
+            self._caption_monitor=self._caption_hit=self._caption_drag=self._caption_resize=None
         if clip is None:
             self.preview_generation=self.preview_decoder.invalidate()
             self.preview_label.configure(image='',text='Import your first clip  ↗\n\nThen add it to the timeline.')
@@ -1506,9 +1512,10 @@ class Studio(tk.Tk):
             canvas=Image.new('RGB',(fw,fh),'black')
             canvas.paste(frame,((fw-frame.width)//2,(fh-frame.height)//2))
             frame=canvas
-            key=(text,pw,ph,fw,fh)
+            size=engine.caption_scale_value(clip.caption_scale)
+            key=(text,pw,ph,fw,fh,size)
             if self._caption_cache is None or self._caption_cache[0]!=key:
-                bitmap=engine.caption_bitmap(text,pw,ph)
+                bitmap=engine.caption_bitmap(text,pw,ph,scale=size)
                 if bitmap is not None:
                     bw,bh=bitmap.size
                     scaled=bitmap.resize((max(1,round(bw*fw/pw)),max(1,round(bh*fh/ph))),Image.Resampling.LANCZOS)
@@ -1521,9 +1528,14 @@ class Studio(tk.Tk):
                 frame.paste(bitmap,(x,y),bitmap)
                 left,top=(width-fw)//2,(height-fh)//2
                 self._caption_hit=(clip,left,top,fw,fh,x,y,bitmap.width,bitmap.height)
-                if self._caption_drag is not None:
-                    ImageDraw.Draw(frame).rectangle((max(0,x-2),max(0,y-2),
+                if not getattr(self,'playing',False):
+                    draw=ImageDraw.Draw(frame)
+                    draw.rectangle((max(0,x-2),max(0,y-2),
                         min(fw-1,x+bitmap.width+1),min(fh-1,y+bitmap.height+1)),outline=ACCENT2,width=1)
+                    for hx,hy in self._caption_corners(self._caption_hit):
+                        hx-=left;hy-=top
+                        draw.rectangle((max(0,hx-3),max(0,hy-3),min(fw-1,hx+3),min(fh-1,hy+3)),
+                                       fill='white',outline=ACCENT2)
         else:frame.thumbnail((width,height),Image.Resampling.BILINEAR)
         self.cached_pic=ImageTk.PhotoImage(frame)
         self.preview_label.configure(image=self.cached_pic,text='')
@@ -1535,19 +1547,68 @@ class Studio(tk.Tk):
         _,current,_=self.project.clip_at(self.playhead)
         return current is clip and left+x-6<=event.x<=left+x+bw+6 and top+y-6<=event.y<=top+y+bh+6
 
+    def _caption_corners(self,hit):
+        _,left,top,fw,fh,x,y,bw,bh=hit
+        x1=left+max(0,x-2);x2=left+min(fw-1,x+bw+1)
+        y1=top+max(0,y-2);y2=top+min(fh-1,y+bh+1)
+        return ((x1,y1),(x2,y1),(x1,y2),(x2,y2))
+
+    def _caption_handle(self,event):
+        hit=self._caption_hit
+        if hit is None:return None
+        _,current,_=self.project.clip_at(self.playhead)
+        if current is not hit[0]:return None
+        corners=self._caption_corners(hit)
+        index=min(range(4),key=lambda i:(event.x-corners[i][0])**2+(event.y-corners[i][1])**2)
+        hx,hy=corners[index]
+        return index if abs(event.x-hx)<=5 and abs(event.y-hy)<=5 else None
+
     def _caption_hover(self,event):
-        self.preview_label.configure(cursor='fleur' if self._caption_drag or self._caption_under_mouse(event) else '')
+        handle=self._caption_handle(event)
+        resize=getattr(self,'_caption_resize',None)
+        cursor=('size_nw_se' if os.name=='nt' else 'sizing') if resize or handle is not None else ('fleur' if self._caption_drag or self._caption_under_mouse(event) else '')
+        try:self.preview_label.configure(cursor=cursor)
+        except tk.TclError:self.preview_label.configure(cursor='fleur' if cursor else '')
+
+    def _caption_sync_size(self,clip):
+        index=getattr(self,'selected',-1)
+        if 0<=index<len(self.project.clips) and self.project.clips[index] is clip and hasattr(self,'caption_size_var'):
+            self.caption_size_var.set(f'{clip.caption_scale*100:.1f}')
 
     def _caption_press(self,event):
-        if self.exporting or not self._caption_under_mouse(event):return
+        handle=self._caption_handle(event)
+        if self.exporting or (handle is None and not self._caption_under_mouse(event)):return
         self._stop_preview_audio()
         self._invalidate_monitor_fx()
         clip,left,top,fw,fh,x,y,bw,bh=self._caption_hit
+        if handle is not None:
+            hx,hy=self._caption_corners(self._caption_hit)[handle]
+            vx=hx-(left+x+bw/2);vy=hy-(top+y+bh/2)
+            self._caption_resize=(clip,event.x,event.y,vx,vy,engine.caption_scale_value(clip.caption_scale),False)
+            self._caption_drag=None
+            self._paint_caption_monitor()
+            return 'break'
         self._caption_drag=(clip,event.x-(left+x+bw/2),event.y-(top+y+bh/2),False)
         self._paint_caption_monitor()
         return 'break'
 
     def _caption_move(self,event):
+        resize=getattr(self,'_caption_resize',None)
+        if resize is not None:
+            clip,sx,sy,vx,vy,initial,snapped=resize
+            _,current,_=self.project.clip_at(self.playhead)
+            if current is not clip:
+                self._caption_resize=None;return
+            factor=1+((event.x-sx)*vx+(event.y-sy)*vy)/max(1.,vx*vx+vy*vy)
+            value=engine.caption_scale_value(initial*factor)
+            if not snapped:
+                if abs(value-initial)<.01:return
+                self._snapshot()
+                self._caption_resize=(clip,sx,sy,vx,vy,initial,True)
+            clip.caption_scale=value
+            self._caption_sync_size(clip)
+            self._paint_caption_monitor()
+            return 'break'
         if self._caption_drag is None or self._caption_hit is None:return
         clip,dx,dy,snapped=self._caption_drag
         shown,left,top,fw,fh,x,y,bw,bh=self._caption_hit
@@ -1565,6 +1626,13 @@ class Studio(tk.Tk):
         return 'break'
 
     def _caption_release(self,event):
+        resize=getattr(self,'_caption_resize',None)
+        if resize is not None:
+            self._caption_resize=None
+            self._paint_caption_monitor()
+            if resize[-1]:self.status_var.set(f'Caption size: {resize[0].caption_scale*100:.0f}% — Ctrl+Z to undo.')
+            self._caption_hover(event)
+            return 'break'
         if self._caption_drag is None:return
         moved=self._caption_drag[3]
         self._caption_drag=None
@@ -1595,7 +1663,7 @@ class Studio(tk.Tk):
                     if error:
                         self.preview_label.configure(image='',text='Cannot preview this frame\n'+error[:130])
                         self.cached_pic=None
-                        self._caption_monitor=self._caption_hit=self._caption_drag=None
+                        self._caption_monitor=self._caption_hit=self._caption_drag=self._caption_resize=None
                     elif frame is not None:
                         stack=self._monitor_fx_stack()
                         if stack:

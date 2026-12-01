@@ -122,6 +122,7 @@ class Clip:
     caption: str = ''
     caption_x: float = 0.5
     caption_y: float = 0.8
+    caption_scale: float = 1.0
 
     @property
     def duration(self) -> float:
@@ -280,7 +281,13 @@ def _caption_line(text,direction,native):
     return text,{}
 
 
-def caption_bitmap(text: str, width: int, height: int, *, force_basic=False):
+def caption_scale_value(value):
+    try:value=float(value)
+    except (TypeError,ValueError):return 1.0
+    return max(.25,min(4.,value)) if math.isfinite(value) else 1.0
+
+
+def caption_bitmap(text: str, width: int, height: int, *, force_basic=False, scale=1.0):
     """Tight RGBA caption bitmap shared by preview and export."""
     from PIL import Image, ImageDraw, ImageFont, features
     fontpath = next((p for p in [
@@ -288,7 +295,8 @@ def caption_bitmap(text: str, width: int, height: int, *, force_basic=False):
         'C:/Windows/Fonts/arialbd.ttf',
         '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
     ] if os.path.exists(p)), None)
-    size = max(20, round(width / 31))
+    scale=caption_scale_value(scale)
+    size = max(5, round(max(20, round(width / 31))*scale))
     native=not force_basic and features.check_feature('raqm')
     layout=ImageFont.Layout.RAQM if native else ImageFont.Layout.BASIC
     try:
@@ -305,7 +313,7 @@ def caption_bitmap(text: str, width: int, height: int, *, force_basic=False):
         for word in paragraph.split():
             trial = (chunk + ' ' + word).strip()
             display,opts=_caption_line(trial,direction,native)
-            if chunk and draw.textlength(display,font=font,**opts) > width * .83:
+            if chunk and draw.textlength(display,font=font,**opts) > width * .83 * scale:
                 lines.append(_caption_line(chunk,direction,native))
                 chunk = word
             else:
@@ -338,10 +346,10 @@ def caption_placement(width, height, bitmap_width, bitmap_height, x=.5, y=.8):
     return axis(width,bitmap_width,x,.5),axis(height,bitmap_height,y,.8)
 
 
-def _generate_caption_png(text: str, path: str, width: int, height: int, x=.5, y=.8) -> None:
+def _generate_caption_png(text: str, path: str, width: int, height: int, x=.5, y=.8, scale=1.0) -> None:
     from PIL import Image
     im = Image.new('RGBA', (width, height), (0, 0, 0, 0))
-    bitmap = caption_bitmap(text,width,height)
+    bitmap = caption_bitmap(text,width,height,scale=scale)
     if bitmap is not None:
         im.alpha_composite(bitmap,caption_placement(width,height,*bitmap.size,x,y))
     im.save(path)
@@ -419,7 +427,7 @@ def render(project: Project, output: str, progress: Callable[[str,int,int],None]
             caption_idx = None
             if clip.caption.strip():
                 png = os.path.join(td, f'caption_{i:04d}.png')
-                _generate_caption_png(clip.caption.strip(), png, project.width, project.height, clip.caption_x, clip.caption_y)
+                _generate_caption_png(clip.caption.strip(), png, project.width, project.height, clip.caption_x, clip.caption_y, clip.caption_scale)
                 caption_idx = idx
                 cmd += ['-loop','1','-framerate',str(project.fps), '-i', png]
                 idx += 1
