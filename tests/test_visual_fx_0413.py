@@ -25,7 +25,7 @@ class VisualFX(unittest.TestCase):
         return path
     def test_profiles(self):
         names=ns['VISUAL_FX_PROFILES']
-        self.assertEqual(len(names),8)
+        self.assertEqual(len(names),12)
         self.assertEqual(ns['visual_fx_profile']('Off / Original'),[])
         for name in names:
             stack=ns['visual_fx_profile'](name)

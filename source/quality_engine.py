@@ -3509,7 +3509,10 @@ def render_restored_quality(path, output, opts, status=None, cancel=None,
 VISUAL_FX_NAMES=('Contrast Adaptive Sharpening','Advanced Bloom','Anamorphic Glow',
     'Clarity & Texture Enhancement','Debanding','Vibrance','RGB Color Curves',
     'Highlights & Shadows','3D LUT Import (.cube)','Chromatic Aberration',
-    'Cinematic Vignette','Film Grain','Cinematic Depth of Field')
+    'Cinematic Vignette','Film Grain','Cinematic Depth of Field',
+    'Adaptive Sharpening 2.0','Intelligent Denoising','Compression Artifact Removal',
+    'Advanced Debanding','Micro-Contrast Enhancement','Edge-Aware Enhancement',
+    'Selective Bloom','Adaptive Color Enhancement','Temporal Detail Stabilization')
 
 def visual_fx_validate(stack):
     if not isinstance(stack,list) or len(stack)>24:raise ValueError('Use at most 24 visual effects.')
@@ -3540,6 +3543,23 @@ def visual_fx_graph(stack,folder):
         if not item['enabled'] or a<=0:continue
         name=item['name']
         if name=='Contrast Adaptive Sharpening':f=f'cas=strength={a:.4f}'
+        elif name=='Adaptive Sharpening 2.0':
+            f=f'cas=strength={a*.65:.4f}:planes=1'
+        elif name=='Intelligent Denoising':
+            f=f'hqdn3d={a*2:.4f}:{a*1.5:.4f}:{a*1.2:.4f}:{a*.9:.4f}'
+        elif name=='Compression Artifact Removal':
+            f=f'deblock=filter=weak:block=8:alpha={.015+a*.045:.5f}:beta={.008+a*.025:.5f}:gamma={.008+a*.025:.5f}:delta={.008+a*.025:.5f}:planes=7'
+        elif name=='Advanced Debanding':
+            t=.001+a*.012
+            f=f'format=yuv444p16le,deband=1thr={t:.5f}:2thr={t:.5f}:3thr={t:.5f}:range={round(8+a*16)}:coupling=1,format=yuv444p'
+        elif name=='Micro-Contrast Enhancement':
+            f=f'unsharp=9:9:{a*.55:.4f}:5:5:0'
+        elif name=='Edge-Aware Enhancement':
+            f=f'smartblur=lr=1.1:ls={-a*.55:.4f}:lt=8:cr=1:cs=0:ct=0'
+        elif name=='Adaptive Color Enhancement':
+            f=f'vibrance=intensity={a*.45:.4f}'
+        elif name=='Temporal Detail Stabilization':
+            f=f'hqdn3d=0.01:0.01:{a*1.8:.4f}:{a*1.1:.4f}'
         elif name=='Clarity & Texture Enhancement':f=f'unsharp=9:9:{a*.75:.4f}:5:5:0,unsharp=3:3:{a*.45:.4f}:3:3:0'
         elif name=='Debanding':
             t=.004+a*.035
@@ -3559,16 +3579,19 @@ def visual_fx_graph(stack,folder):
             shift=max(1,round(a*6));f=f'format=gbrp,rgbashift=rh={shift}:bh={-shift}:edge=smear'
         elif name=='Cinematic Vignette':f=f'vignette=angle={a*.55:.5f}'
         elif name=='Film Grain':f=f'noise=alls={max(1,round(a*22))}:allf=t+u'
-        elif name in ('Advanced Bloom','Anamorphic Glow'):
+        elif name in ('Advanced Bloom','Anamorphic Glow','Selective Bloom'):
             # Highlight-only glow, not a global soft-focus filter.
             sig=max(1.,a*15.)
-            blur=(f'gblur=sigma={sig:.4f}' if name=='Advanced Bloom' else
+            blur=(f'gblur=sigma={sig:.4f}' if name!='Anamorphic Glow' else
                   f'gblur=sigma={max(3.,a*45.):.4f}:sigmaV={max(.5,a*2.):.4f}')
             # Explicit screen interpolation from the original, not FFmpeg mode opacity
             # (which weights the first input and previously darkened the base).
             extract="lutrgb=r='max(0,(val-150)*2.2)':g='max(0,(val-150)*2.2)':b='max(0,(val-150)*2.2)'"
+            gain=a*(.30 if name=='Selective Bloom' else .65)
+            if name=='Selective Bloom':
+                extract="lutrgb=r='max(0,(val-185)*2.8)':g='max(0,(val-185)*2.8)':b='max(0,(val-185)*2.8)'"
             f=(f'format=gbrp,split=2[fx{i}base][fx{i}src];[fx{i}src]'+extract+','+blur+
-               f"[fx{i}glow];[fx{i}base][fx{i}glow]blend=all_expr='A+(255-A)*B/255*{a*.65:.4f}'")
+               f"[fx{i}glow];[fx{i}base][fx{i}glow]blend=all_expr='A+(255-A)*B/255*{gain:.4f}'")
         elif name=='Cinematic Depth of Field':
             # Fixed center focus, not AI depth or subject segmentation.
             expr=f"min(1,max(0,(sqrt(pow((X-W/2)/(W/2),2)+pow((Y-H/2)/(H/2),2))-0.28)*{a*2.2:.4f}))"
@@ -3584,6 +3607,74 @@ def visual_fx_graph(stack,folder):
         else:raise ValueError('Unsupported visual effect')
         stages.append(f)
     return ','.join(stages+['format=yuv420p']) if stages else ''
+
+def ultra_encode_args(project,hardware):
+    quality=project.render_quality
+    bitrate=engine.TIKTOK_BITRATES.get(quality)
+    gop=max(1,int(project.fps)*2)
+    if hardware:
+        args=['-c:v','h264_nvenc','-preset','p6' if quality=='TikTok Optimized' else 'p7',
+              '-tune','hq','-rc','vbr','-multipass','fullres','-spatial_aq','1','-temporal_aq','1',
+              '-aq-strength','8','-rc-lookahead','32','-bf','3','-b_ref_mode','middle']
+        if bitrate:args+=['-b:v',f'{bitrate}M','-maxrate',f'{bitrate*1.5:g}M','-bufsize',f'{bitrate*2}M']
+        else:args+=['-cq',str(project.crf),'-b:v','0']
+    else:
+        args=['-c:v','libx264','-preset','slow','-bf','3','-x264-params','aq-mode=2:rc-lookahead=48']
+        if bitrate:args+=['-b:v',f'{bitrate}M','-maxrate',f'{bitrate*1.5:g}M','-bufsize',f'{bitrate*2}M']
+        else:args+=['-crf',str(project.crf)]
+    return args+['-g',str(gop),'-profile:v','high','-pix_fmt','yuv420p',
+                 '-color_range','tv','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
+
+
+def ultra_clip_graph(project,clip,info,folder,caption=False):
+    """Source -> independent foreground FX / background -> canvas -> caption.
+    SDR output. Avoid a lossy video master between the processing stages."""
+    w,h,fps=project.width,project.height,project.fps
+    speed=clip.speed if clip.kind=='video' else 1.
+    fx=visual_fx_graph(getattr(project,'_cazy_visual_fx',[]),folder)
+    source=(f'[0:v]setpts=(PTS-STARTPTS)/{speed:.9g},fps={fps},'
+            f'scale=iw:ih:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv,'
+            'setsar=1,format=yuv444p')
+    if project.canvas_mode=='blur':
+        fw,fh,x,y=engine.canvas_geometry(info.width,info.height,w,h,clip)
+        bw,bh=engine.canvas_background_size(w,h)
+        blur=engine.canvas_value(project.canvas_blur,0,100,50)
+        gain=engine.canvas_value(project.canvas_brightness,0,150,85)/100
+        bg=(f'scale={bw}:{bh}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,'
+            f'crop={bw}:{bh},setsar=1,format=yuv420p')
+        if blur:bg+=f',gblur=sigma={min(bw,bh)*.065*blur/100:.5f}'
+        bg+=f",lutyuv=y='clip((val-16)*{gain:.6f}+16,16,235)',scale={w}:{h}:flags=bilinear"
+        fg=(fx+',' if fx else '')+f'scale={fw}:{fh}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p'
+        graph=source+';'
+        graph=source+',split=2[bgsrc][fgsrc];[bgsrc]'+bg+'[bg];[fgsrc]'+fg+'[fg];'+f'[bg][fg]overlay=x={x}:y={y}:shortest=1[vbase]'
+    else:
+        graph=source+','+(fx+',' if fx else '')+(
+            f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos+accurate_rnd,'
+            f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[vbase]')
+    if caption:
+        graph+=';[vbase][1:v]overlay=x=0:y=0:shortest=1[vcomposed]'
+    else:graph+=';[vbase]null[vcomposed]'
+    return graph+(';[vcomposed]format=yuv420p,'
+        'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709[v]')
+
+
+def ultra_segment_command(ff,project,clip,info,folder,output,frames,index):
+    folder=Path(folder)
+    cmd=[str(ff),'-hide_banner','-loglevel','error','-nostdin','-y','-filter_complex_threads','1']
+    if clip.kind=='image':cmd+=['-loop','1','-framerate',str(project.fps)]
+    else:cmd+=['-ss',f'{clip.start:.9f}','-t',f'{clip.end-clip.start:.9f}']
+    cmd+=['-i',str(Path(clip.path).resolve())]
+    caption=bool(clip.caption.strip())
+    if caption:
+        png=folder/f'caption{index:05d}.png'
+        engine._generate_caption_png(clip.caption.strip(),str(png),project.width,project.height,
+                                     clip.caption_x,clip.caption_y,clip.caption_scale)
+        cmd+=['-loop','1','-framerate',str(project.fps),'-i',str(png.resolve())]
+    graph=ultra_clip_graph(project,clip,info,folder,caption)
+    graph=graph[:-3]+f',tpad=stop_mode=clone:stop_duration={frames/project.fps:.9f}[v]'
+    return cmd+['-filter_complex',graph,'-map','[v]','-an','-frames:v',str(frames),
+                '-r',str(project.fps),'-fps_mode','cfr','-c:v','ffv1','-level','3','-pix_fmt','yuv420p',str(Path(output).resolve())]
+
 
 def visual_fx_render(ff,source,output,stack,cancel=None,progress=None,encoder='Auto / NVIDIA NVENC',crf=17):
     source=str(Path(source).resolve());output=str(Path(output).resolve())
@@ -3625,6 +3716,20 @@ def visual_fx_preview(ff,path,source_time,stack,width,height):
 # ---- Visual FX profiles: curated looks, not every effect at maximum ----
 VISUAL_FX_PROFILES={
     'Off / Original': ('No visual processing.', []),
+    'Natural Clean': ('Light artifact cleanup, restrained color and crisp edges.', [
+        ('Compression Artifact Removal',12,{}),('Intelligent Denoising',12,{}),('Advanced Debanding',20,{}),
+        ('Micro-Contrast Enhancement',20,{}),('Adaptive Color Enhancement',12,{}),('Adaptive Sharpening 2.0',25,{})]),
+    'TikTok Ultra': ('Compression-conscious Genshin detail; no added grain.', [
+        ('Compression Artifact Removal',20,{}),('Intelligent Denoising',25,{}),('Advanced Debanding',35,{}),
+        ('Micro-Contrast Enhancement',35,{}),('Adaptive Color Enhancement',30,{}),('Selective Bloom',15,{}),
+        ('Adaptive Sharpening 2.0',50,{})]),
+    'Anime Ultra': ('Clean outlines and stronger anime color with restrained highlights.', [
+        ('Intelligent Denoising',18,{}),('Advanced Debanding',35,{}),('Edge-Aware Enhancement',35,{}),
+        ('Micro-Contrast Enhancement',40,{}),('Adaptive Color Enhancement',45,{}),('Selective Bloom',35,{}),
+        ('Adaptive Sharpening 2.0',65,{})]),
+    'Maximum Detail': ('Stronger detail for high-quality footage; check for halos.', [
+        ('Compression Artifact Removal',20,{}),('Advanced Debanding',35,{}),('Micro-Contrast Enhancement',65,{}),
+        ('Edge-Aware Enhancement',45,{}),('Adaptive Color Enhancement',30,{}),('Adaptive Sharpening 2.0',75,{})]),
     'Fast / Clean': ('Light cleanup and detail; fewer filters for faster rendering.', [
         ('Debanding',15,{}),('Vibrance',15,{}),('Contrast Adaptive Sharpening',20,{})]),
     'Balanced / Recommended': ('Clean Genshin detail, natural colors and controlled glow.', [

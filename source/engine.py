@@ -196,7 +196,8 @@ class Project:
         return cls(clips=clips, **fields)
 
 
-TEMPLATE_QUALITIES={'High':19,'Balanced':23,'Smaller File':27}
+TEMPLATE_QUALITIES={'High':17,'Balanced':21,'Smaller File':27,'TikTok Optimized':17,'TikTok Ultra':15,'TikTok Maximum':13}
+TIKTOK_BITRATES={'TikTok Optimized':12,'TikTok Ultra':20,'TikTok Maximum':35}
 TEMPLATE_PIPELINES=('NVIDIA Fast','AI Anime (Real-ESRGAN)','AI General (Real-ESRGAN)',
                     'RIFE AI + Anime','Standard editor')
 TEMPLATE_SAMPLING=('Fast (30 FPS)','Balanced (60 FPS)','Every output frame')

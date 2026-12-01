@@ -390,6 +390,9 @@ class Studio(tk.Tk):
                 if key in library and not messagebox.askyesno('Replace template',f'Replace "{key}"?',parent=dialog):return
                 settings=engine.template_capture(self.project,clip,include.get())
                 settings['render']={'pipeline':pipeline.get(),'quality':quality.get(),'sampling':sampling.get()}
+                if quality.get() in engine.TIKTOK_BITRATES:
+                    settings['format']={'width':1080,'height':1920,'fps':60}
+                    if pipeline.get() not in ('NVIDIA Fast','Standard editor'):settings['render']['pipeline']='NVIDIA Fast'
                 settings['effects']=quality_engine.visual_fx_validate(settings['effects'])
                 library[key]=engine.template_validate(settings)
                 engine.template_write_library(self._template_path(),library)
@@ -567,6 +570,7 @@ class Studio(tk.Tk):
         preview=tk.Label(right,bg='#070b13',fg=MUTED,text='Preparing preview')
         preview.pack(fill='both',expand=True,padx=10,pady=4)
         split=tk.DoubleVar(value=.5)
+        full_frame=tk.BooleanVar(value=False)
         def paint():
             if images['a'] is None or images['b'] is None:return
             a=images['a'];b=images['b'];cut=round(a.width*split.get())
@@ -589,10 +593,11 @@ class Studio(tk.Tk):
             if state['busy']:state['pending']=True;return
             state['busy']=True;state['pending']=False;seq=state['serial']
             current=copy.deepcopy(stack)
+            aw,ah=(self.project.width,self.project.height) if full_frame.get() else (pw,ph)
             status.set('Rendering A/B preview…')
             def worker():
                 try:
-                    pair=quality_engine.visual_fx_preview(engine.get_ffmpeg(),source_path,source_time,current,pw,ph)
+                    pair=quality_engine.visual_fx_preview(engine.get_ffmpeg(),source_path,source_time,current,aw,ah)
                     results.put((seq,pair,None))
                 except Exception as exc:results.put((seq,None,str(exc)))
             threading.Thread(target=worker,daemon=True).start()
@@ -629,6 +634,7 @@ class Studio(tk.Tk):
             preset_desc.set(quality_engine.VISUAL_FX_PROFILES[name][0])
             refresh_list(0 if stack else None);show_props();schedule()
         preset_box.bind('<<ComboboxSelected>>',load_profile)
+        tk.Checkbutton(right,text='Full-resolution comparison (slower)',variable=full_frame,command=schedule,bg=CARD,fg=TEXT,selectcolor=CARD2,activebackground=CARD).pack(anchor='w',padx=12)
         def selected():
             i=state['selected'];return stack[i] if 0<=i<len(stack) else None
         def show_props():
@@ -2191,7 +2197,7 @@ class Studio(tk.Tk):
         dialog=tk.Toplevel(self)
         dialog.title(f'Cazy Studio v{APP_VERSION} — GPU / AI Export')
         dialog.configure(bg=CARD)
-        dialog.geometry('520x655')
+        dialog.geometry('540x710')
         dialog.resizable(False,False)
         dialog.transient(self)
         dialog.grab_set()
@@ -2205,7 +2211,7 @@ class Studio(tk.Tk):
         self._label(dialog,'Frame rate',10,MUTED).pack(anchor='w',padx=20)
         ttk.Combobox(dialog,state='readonly',values=['24','30','60','120','240'],textvariable=export_fps,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,11))
         self._label(dialog,'Quality',10,MUTED).pack(anchor='w',padx=20)
-        ttk.Combobox(dialog,state='readonly',values=['High','Balanced','Smaller File'],textvariable=export_quality,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,14))
+        ttk.Combobox(dialog,state='readonly',values=tuple(engine.TEMPLATE_QUALITIES),textvariable=export_quality,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,14))
         self._label(dialog,'Editor processing pipeline',10,ACCENT2,True).pack(anchor='w',padx=20)
         pipeline=tk.StringVar(value=self.project.render_pipeline)
         ttk.Combobox(dialog,state='readonly',values=_EDITOR_RENDER_MODES,
@@ -2214,7 +2220,7 @@ class Studio(tk.Tk):
         ai_sampling=tk.StringVar(value=self.project.render_sampling)
         ttk.Combobox(dialog,state='readonly',values=('Fast (30 FPS)','Balanced (60 FPS)','Every output frame'),
             textvariable=ai_sampling,style='Field.TCombobox').pack(fill='x',padx=20,pady=(3,8))
-        tk.Label(dialog,text='NVIDIA Fast uses CUDA decode/scale where compatible, NVENC, and CPU fallback. AI modes require the existing RIFE / Real-ESRGAN addons. Captions retain the original renderer.',
+        tk.Label(dialog,text='NVIDIA Fast / Standard: lossless composition, final HQ H.264 encode. TikTok profiles use 1080 × 1920 at 60 FPS. Neural modes use their existing pipeline and require AI addons.',
             bg=CARD,fg=MUTED,wraplength=470,justify='left',anchor='w').pack(fill='x',padx=20,pady=(1,8))
         def setup_ai():
             installer=Path(__file__).resolve().parent/'Install_AI_Addons.bat'
@@ -2225,7 +2231,23 @@ class Studio(tk.Tk):
                 messagebox.showinfo('AI Addons','Use Quality Lab > AI Addons Setup / Repair.',parent=dialog)
         self._button(dialog,'AI ADDONS SETUP',setup_ai,small=True).pack(anchor='w',padx=20,pady=(0,7))
         self._label(dialog,f'Estimated output duration: {engine.fmt_time(self.project.duration)}',9,MUTED).pack(anchor='w',padx=20,pady=(0,11))
+        estimate=tk.StringVar()
+        def refresh_estimate(*args):
+            rate=engine.TIKTOK_BITRATES.get(export_quality.get())
+            estimate.set(f'Estimated size: {(rate+.192)*self.project.duration/8:.1f} MB (target bitrate, approximate)' if rate else 'Estimated size: varies with source complexity (constant quality)')
+        def choose_quality(*args):
+            if export_quality.get() in engine.TIKTOK_BITRATES:
+                export_res.set('1080 × 1920');export_fps.set('60')
+                if pipeline.get() not in ('NVIDIA Fast','Standard editor'):pipeline.set('NVIDIA Fast')
+            refresh_estimate()
+        export_quality.trace_add('write',choose_quality)
+        choose_quality()
+        tk.Label(dialog,textvariable=estimate,bg=CARD,fg=MUTED,wraplength=490).pack(anchor='w',padx=20,pady=(0,5))
         def store_render_settings():
+            if export_quality.get() in engine.TIKTOK_BITRATES:
+                if (export_res.get(),export_fps.get())!=('1080 × 1920','60') or pipeline.get() not in ('NVIDIA Fast','Standard editor'):
+                    messagebox.showerror('TikTok profile','Select 1080 × 1920, 60 FPS and NVIDIA Fast or Standard editor.',parent=dialog)
+                    return False
             self._snapshot()
             self.project.width,self.project.height=preview_tools.parse_resolution(export_res.get())
             self.project.fps=int(export_fps.get())
@@ -2234,8 +2256,9 @@ class Studio(tk.Tk):
             self.project.render_pipeline=pipeline.get()
             self.project.render_sampling=ai_sampling.get()
             self._refresh_all()
+            return True
         def save_settings():
-            store_render_settings()
+            if not store_render_settings():return
             dialog.destroy()
             self.status_var.set('Export settings saved. Use Templates > Save Current Setup as Template to reuse them.')
         self._button(dialog,'SAVE SETTINGS WITHOUT EXPORT',save_settings,small=True).pack(fill='x',padx=20,pady=(0,4))
@@ -2244,7 +2267,7 @@ class Studio(tk.Tk):
                 initialfile=Path(self.project_file).stem.replace('.cazy','')+'.mp4' if self.project_file else 'Cazy_Studio_Edit.mp4',
                 filetypes=[('MP4 video','*.mp4')])
             if not dest:return
-            store_render_settings()
+            if not store_render_settings():return
             dialog.destroy()
             self._start_export(dest,pipeline.get(),ai_sampling.get())
         self._button(dialog,'EXPORT MP4',go,True).pack(fill='x',padx=20,pady=5)
@@ -2530,8 +2553,68 @@ def _editor_ai_base_fps(project,probe):
     return min(target,max(1,round(max(rates,default=target))))
 
 
+def _render_editor_ultra(project,output,mode,report,cancel):
+    """Render each clip once to lossless FFV1, then encode final MP4 once."""
+    for clip in project.clips:clip.validate()
+    if not project.clips:raise ValueError('Add a video or image first.')
+    if project.render_quality in engine.TIKTOK_BITRATES and (project.width,project.height,project.fps)!=(1080,1920,60):
+        raise ValueError('TikTok export profiles require 1080 × 1920 at 60 FPS.')
+    ff=engine.get_ffmpeg()
+    if mode=='NVIDIA Fast':
+        ff,hw,_=quality_engine._select_nvenc_ffmpeg(ff,'Auto / NVIDIA NVENC',
+            status=lambda msg:report(msg,0,100),cancel=cancel)
+    else:hw=False
+    ff=str(ff)
+    total=max(.001,float(project.duration));elapsed=0.
+    output=str(Path(output).resolve())
+    with tempfile.TemporaryDirectory(prefix='cazy_ultra_') as scratch:
+        folder=Path(scratch);parts=[]
+        for i,clip in enumerate(project.clips):
+            if cancel.is_set():raise RuntimeError('Cancelled by user.')
+            duration=clip.duration
+            frames=round((elapsed+duration)*project.fps)-round(elapsed*project.fps)
+            if frames>0:
+                path=folder/f'clip{i:05d}.mkv'
+                label=f'Lossless composition • clip {i+1}/{len(project.clips)}'
+                report(label,70*elapsed/total,100)
+                cmd=quality_engine.ultra_segment_command(ff,project,clip,engine.probe(clip.path),folder,path,frames,i)
+                quality_engine._run(cmd,None,cancel,cwd=folder,ffmpeg_duration=frames/project.fps,
+                    ffmpeg_fps=project.fps,on_progress=lambda f,d,t,e=elapsed,n=duration,l=label:report(l,70*min(total,e+n*f)/total,100))
+                parts.append((path,frames))
+            elapsed+=duration
+        if not parts:raise RuntimeError('No exportable frames.')
+        listing=folder/'concat.txt'
+        listing.write_text(''.join("file '"+p.name+"'\n"+f'duration {n/project.fps:.12f}\n' for p,n in parts),encoding='utf-8')
+        report('Mixing audio',72,100)
+        audio=_build_preview_audio(project,folder,cancel,ffmpeg=ff)
+        frames=sum(n for _,n in parts)
+        temp=folder/'final.mp4'
+        for hardware in ((True,False) if hw else (False,)):
+            try:
+                report('Final H.264 encode • '+('NVENC HQ' if hardware else 'CPU x264 HQ'),76,100)
+                cmd=[ff,'-hide_banner','-loglevel','error','-nostdin','-y','-f','concat','-safe','1',
+                    '-i',str(listing),'-i',str(audio),'-map','0:v:0','-map','1:a:0',
+                    '-r',str(project.fps),'-fps_mode','cfr',*quality_engine.ultra_encode_args(project,hardware),
+                    '-frames:v',str(frames),'-c:a','aac','-b:a','192k','-ar','48000','-ac','2',
+                    '-movflags','+faststart','-t',f'{frames/project.fps:.9f}',str(temp)]
+                quality_engine._run(cmd,None,cancel,ffmpeg_duration=frames/project.fps,ffmpeg_fps=project.fps,
+                    on_progress=lambda f,d,t:report('Final H.264 encode',76+23*f,100))
+                break
+            except RuntimeError:
+                if cancel.is_set() or not hardware:raise
+                report('NVENC HQ unavailable — using CPU x264 HQ',76,100)
+        if not temp.is_file() or temp.stat().st_size<512:raise RuntimeError('No final video produced.')
+        shutil.copy2(temp,output)
+    report('Complete',100,100)
+    return output
+
+
 def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
     if mode not in _EDITOR_RENDER_MODES:raise ValueError('Unknown editor processing pipeline')
+    if mode in ('NVIDIA Fast','Standard editor'):
+        return _render_editor_ultra(project,output,mode,report,cancel)
+    if project.render_quality in engine.TIKTOK_BITRATES:
+        raise ValueError('Use NVIDIA Fast or Standard editor for TikTok bitrate profiles. Neural modes retain their existing render pipeline.')
     fx=getattr(project,'_cazy_visual_fx',[])
     if any(item.get('enabled',True) and float(item.get('amount',50))>0 for item in fx):
         return _render_editor_visual_fx(project,output,mode,sampling,report,cancel)
