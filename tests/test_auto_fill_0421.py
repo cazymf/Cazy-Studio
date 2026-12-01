@@ -1,4 +1,6 @@
 import os
+import ast
+import copy
 import sys
 import subprocess
 import tempfile
@@ -36,6 +38,40 @@ class CanvasTests(unittest.TestCase):
             c.foreground_scale=.75
             _,smaller=engine.canvas_preview(source,w,h,c,p)
             self.assertLess(smaller[0],rect[0])
+
+    def test_foreground_mouse_transform(self):
+        from types import SimpleNamespace
+        tree=ast.parse((ROOT/'source'/'app.py').read_text(encoding='utf-8'))
+        studio=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Studio')
+        names={'_canvas_handles','_canvas_target','_monitor_press','_monitor_move','_monitor_release'}
+        nodes=[n for n in studio.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        ns={'engine':engine}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),'canvas_methods','exec'),ns)
+        class Dummy:pass
+        for name in names:setattr(Dummy,name,ns[name])
+        a=Dummy()
+        c=engine.Clip('x','image')
+        a.project=engine.Project(clips=[c],canvas_mode='blur',width=1080,height=1920)
+        a.playhead=0;a.exporting=False;a._canvas_edit=True;a._canvas_drag=None
+        a._canvas_hit=(c,100,0,270,480,446,250,-88,115)
+        saved=[]
+        a._snapshot=lambda:saved.append(copy.deepcopy(a.project))
+        a._stop_preview_audio=lambda:None
+        a._invalidate_monitor_fx=lambda:None
+        a._paint_caption_monitor=lambda:None
+        a.status_var=SimpleNamespace(set=lambda _:None)
+        evt=lambda x,y:SimpleNamespace(x=x,y=y)
+        a._monitor_press(evt(235,240))
+        a._monitor_move(evt(235,288))
+        a._monitor_release(evt(235,288))
+        self.assertAlmostEqual(c.foreground_y,.6)
+        self.assertEqual(len(saved),1)
+        hx,hy=a._canvas_handles(a._canvas_hit)[3]
+        a._monitor_press(evt(hx,hy))
+        a._monitor_move(evt(hx+30,hy+30))
+        a._monitor_release(evt(hx+30,hy+30))
+        self.assertGreater(c.foreground_scale,1.65)
+        self.assertEqual(len(saved),2)
 
     @unittest.skipIf(os.name=='nt','FFmpeg export verified on Linux')
     def test_export(self):

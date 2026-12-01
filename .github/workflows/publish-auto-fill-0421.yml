@@ -1,4 +1,4 @@
-name: Publish Cazy Studio v0.4.21 Auto Fill Canvas
+name: Publish Cazy Studio v0.4.21 Auto Fill Canvas (verified framing)
 on:
   push:
     branches: [main]

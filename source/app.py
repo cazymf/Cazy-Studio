@@ -648,6 +648,9 @@ class Studio(tk.Tk):
     def _refresh_all(self):
         self._invalidate_monitor_fx()
         self._invalidate_preview_audio()
+        if self.project.canvas_mode!='blur':self._canvas_edit=False
+        if hasattr(self,'canvas_frame_btn'):
+            self.canvas_frame_btn.configure(text='FRAME ON' if self._canvas_edit else 'FRAME')
         self.selected=min(self.selected,len(self.project.clips)-1)
         self.playhead=min(self.playhead,self.project.duration)
         self.dim_label.configure(text=f'PROJECT {self.project.width} × {self.project.height}  •  {self.project.fps} FPS')
@@ -707,8 +710,10 @@ class Studio(tk.Tk):
             first_clip=not self.project.clips
             self.project.clips.append(clip)
             if first_clip and info.kind=='video':
-                self.project.width,self.project.height,self.project.fps=preview_tools.source_project_format(
-                    info.width,info.height,info.fps)
+                w,h,fps=preview_tools.source_project_format(info.width,info.height,info.fps)
+                if self.project.canvas_mode!='blur':
+                    self.project.width,self.project.height=w,h
+                self.project.fps=fps
             self._music_selected=-1;self._audio_selected=-1
             self.selected=len(self.project.clips)-1
             self.seek(self.project.position_of(self.selected))
@@ -1443,7 +1448,9 @@ class Studio(tk.Tk):
     def _monitor_hover(self,event):
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_hover(event)
         target=self._canvas_target(event)
-        self.preview_label.configure(cursor='fleur' if target=='move' else 'sizing' if target is not None else '')
+        cursor='fleur' if target=='move' else ('size_nw_se' if os.name=='nt' else 'sizing') if target is not None else ''
+        try:self.preview_label.configure(cursor=cursor)
+        except tk.TclError:self.preview_label.configure(cursor='fleur' if cursor else '')
 
     def _monitor_reset(self,event):
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_reset(event)
