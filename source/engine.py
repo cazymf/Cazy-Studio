@@ -33,6 +33,52 @@ def kind_for(path: str) -> str:
     return 'unknown'
 
 
+class ExportTimeEstimate:
+    """Wall-clock ETA from reported weighted pipeline progress, not frame count."""
+    def __init__(self, now):
+        self.started=float(now)
+        self.last_advance=float(now)
+        self.progress=0.0
+        self.samples=[(float(now),0.0)]
+
+    def observe(self, now, progress):
+        now=float(now)
+        pct=max(0.,min(100.,float(progress)))
+        if not math.isfinite(pct) or pct<=self.progress:return
+        self.progress=pct
+        self.last_advance=now
+        # Sample at most twice per second; keep the starting anchor until enough history exists.
+        if now-self.samples[-1][0]>=.5:
+            self.samples.append((now,pct))
+        while len(self.samples)>2 and self.samples[1][0]<now-45:
+            self.samples.pop(0)
+
+    def read(self,now):
+        now=float(now)
+        elapsed=max(0.,now-self.started)
+        if self.progress>=100:
+            return elapsed,0.,None
+        if elapsed<5 or self.progress<1 or now-self.last_advance>15:
+            return elapsed,None,None
+        t,p=self.samples[0]
+        recent_dt=self.last_advance-t
+        recent_dp=self.progress-p
+        if recent_dt<=0 or recent_dp<=0:return elapsed,None,None
+        overall=self.progress/max(elapsed,.001)
+        recent=recent_dp/recent_dt
+        # Mix recent throughput with the full-run average; stage weights are heuristic.
+        rate=.65*recent+.35*overall
+        if rate<=0:return elapsed,None,None
+        return elapsed,(100-self.progress)/rate,rate*60
+
+
+def export_clock(seconds):
+    seconds=max(0,int(seconds+.5))
+    h,rem=divmod(seconds,3600)
+    m,s=divmod(rem,60)
+    return f'{h:d}:{m:02d}:{s:02d}' if h else f'{m:02d}:{s:02d}'
+
+
 def _quiet_process_flags() -> int:
     # Console utilities must not flash a window in a GUI-only Windows process.
     return getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0

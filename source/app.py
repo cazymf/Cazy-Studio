@@ -2361,7 +2361,8 @@ class Studio(tk.Tk):
         self.play_btn.configure(text='▶  Play')
         self.export_window=tk.Toplevel(self)
         self.export_window.title('Rendering Cazy Studio Project  •  0%')
-        self.export_window.geometry('570x210')
+        self.export_window.geometry('620x270')
+        self._export_meter=engine.ExportTimeEstimate(time.monotonic())
         self.export_window.configure(bg=CARD)
         self.export_window.transient(self)
         self.export_window.protocol('WM_DELETE_WINDOW',self.cancel_export)
@@ -2370,6 +2371,10 @@ class Studio(tk.Tk):
         self.export_message.pack(anchor='w',padx=20)
         self.export_bar=ttk.Progressbar(self.export_window,orient='horizontal',maximum=100,style='Cazy.Horizontal.TProgressbar')
         self.export_bar.pack(fill='x',padx=20,pady=(16,8))
+        self.export_timing=self._label(self.export_window,'Elapsed 00:00  •  Remaining: estimating…',10,TEXT)
+        self.export_timing.pack(anchor='w',padx=20,pady=(4,3))
+        self.export_speed=self._label(self.export_window,'Progress rate: measuring…',9,MUTED)
+        self.export_speed.pack(anchor='w',padx=20,pady=(0,8))
         self._button(self.export_window,'Cancel',self.cancel_export,small=True).pack(anchor='e',padx=20)
         self.status_var.set('Rendering editor video — 0.0%')
         self.export_window.lift()
@@ -2384,7 +2389,7 @@ class Studio(tk.Tk):
             last=[0.0]
             def report(msg,cur,total):
                 last[0]=max(last[0],min(100.,cur/max(1,total)*100))
-                self.jobs.put(('progress',msg,last[0]))
+                self.jobs.put(('progress',msg,last[0],time.monotonic()))
             try:
                 result=_render_editor_pipeline(render_project,path,pipeline,ai_sampling,
                     report,self.export_cancel)
@@ -2402,8 +2407,9 @@ class Studio(tk.Tk):
             while True:
                 msg=self.jobs.get_nowait()
                 if msg[0]=='progress':
-                    _,desc,pct=msg
+                    _,desc,pct,*stamp=msg
                     if self.exporting:
+                        self._export_meter.observe(stamp[0] if stamp else time.monotonic(),pct)
                         pct=max(0.,min(100.,float(pct)))
                         self.export_message.config(text=f'{pct:.1f}%  •  {desc[:65]}')
                         self.export_window.title(f'Rendering Cazy Studio Project  •  {pct:.1f}%')
@@ -2425,6 +2431,12 @@ class Studio(tk.Tk):
                         self.status_var.set('Export failed. Check error details.')
         except queue.Empty:
             pass
+        if self.exporting and hasattr(self,'_export_meter'):
+            elapsed,remaining,rate=self._export_meter.read(time.monotonic())
+            eta=engine.export_clock(remaining) if remaining is not None else 'estimating…'
+            if self.export_cancel.is_set():eta='cancelling…'
+            self.export_timing.configure(text=f'Elapsed {engine.export_clock(elapsed)}  •  Remaining: {eta}')
+            self.export_speed.configure(text=f'Progress rate: {rate:.1f}% / min  •  ETA approximate' if rate is not None else 'Progress rate: measuring…')
         self.after(110,self._poll_jobs)
 
     def on_close(self):
