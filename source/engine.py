@@ -33,6 +33,11 @@ def kind_for(path: str) -> str:
     return 'unknown'
 
 
+def _quiet_process_flags() -> int:
+    # Console utilities must not flash a window in a GUI-only Windows process.
+    return getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+
+
 def get_ffmpeg() -> str:
     ff = shutil.which('ffmpeg')
     if ff:
@@ -74,7 +79,8 @@ def probe(path: str) -> MediaInfo:
     fp = get_ffprobe()
     if fp:
         cmd = [fp, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate', '-of', 'json', path]
-        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=30)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=30,
+                           creationflags=_quiet_process_flags())
         if r.returncode == 0:
             try:
                 raw = json.loads(r.stdout)
@@ -100,7 +106,7 @@ def probe(path: str) -> MediaInfo:
 
     # FFmpeg's probe is available even when no standalone ffprobe binary is bundled.
     r = subprocess.run([get_ffmpeg(), '-hide_banner', '-i', path], capture_output=True, text=True,
-                       errors='replace', timeout=35)
+                       errors='replace', timeout=35, creationflags=_quiet_process_flags())
     s = r.stderr
     m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', s)
     duration = float(m.group(1))*3600 + float(m.group(2))*60 + float(m.group(3)) if m else 0
@@ -512,7 +518,7 @@ def _execute(cmd: list[str], progress: Callable[[str],None]|None, cancel=None) -
     import time
     with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as log:
         process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=log)
+                                   stderr=log, creationflags=_quiet_process_flags())
         try:
             while process.poll() is None:
                 if cancel and cancel.is_set():
