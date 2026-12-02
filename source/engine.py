@@ -330,15 +330,22 @@ def add_media(project: Project, path: str) -> Clip:
     return new_clip
 
 
-def split_clip(project: Project, index: int, timeline_time: float) -> bool:
+def split_source_position(project: Project, index: int, timeline_time: float):
     if index < 0 or index >= len(project.clips):
-        return False
-    old = project.clips[index]
-    clip_position = project.position_of(index)
-    local = timeline_time - clip_position
-    if local <= .08 or local >= old.duration - .08:
-        return False
-    split_src = old.start + local * old.speed
+        return None
+    old=project.clips[index]
+    local=timeline_time-project.position_of(index)
+    # Validate in source time, because Clip.validate uses source trim lengths.
+    split_src=old.start+local*old.speed
+    if not math.isfinite(split_src) or split_src-old.start<.08 or old.end-split_src<.08:
+        return None
+    return split_src
+
+
+def split_clip(project: Project, index: int, timeline_time: float) -> bool:
+    split_src=split_source_position(project,index,timeline_time)
+    if split_src is None:return False
+    old=project.clips[index]
     first = copy.deepcopy(old)
     second = copy.deepcopy(old)
     first.end = split_src

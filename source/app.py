@@ -323,7 +323,7 @@ class Studio(tk.Tk):
         self.track_header.bind('<B1-Motion>',self._track_header_drag)
         self.track_header.bind('<ButtonRelease-1>',lambda e:setattr(self,'_track_resize',None))
         self.track_weights=[1.35,1.,1.]
-        self.timeline=tk.Canvas(timeline_body,bg='#0c1423',height=240,highlightthickness=0)
+        self.timeline=tk.Canvas(timeline_body,bg='#0c1423',height=240,highlightthickness=0,takefocus=True)
         self.timeline.pack(side='left',fill='both',expand=True)
         sb=tk.Scrollbar(timeline_shell,orient='horizontal',command=self.timeline.xview)
         sb.pack(fill='x',padx=(121,11),pady=(0,5))
@@ -763,10 +763,23 @@ class Studio(tk.Tk):
         self.bind_all('<Control-b>',lambda e:self.open_autodirector())
         self.bind_all('<Delete>',lambda e:self.remove_clip() if self._keyboard_edits_allowed() else None)
         self.bind_all('<space>',lambda e:self.toggle_play() if self._keyboard_edits_allowed() else None)
-        self.bind_all('<Key-s>',lambda e:self.split_at_playhead() if self._keyboard_edits_allowed() else None)
+        for sequence in ('<KeyPress-s>','<KeyPress-S>'):
+            self.timeline.bind(sequence,self._split_shortcut)
+            self.preview_label.bind(sequence,self._split_shortcut)
+            self.bind_all(sequence,self._split_shortcut)
+
+    def _split_shortcut(self,event):
+        # Plain S (including Caps Lock / Shift+S), not Ctrl+S or Alt+S.
+        if event.state & (0x4|0x8|0x80|0x20000):return None
+        if not self._keyboard_edits_allowed() or self.exporting:return None
+        self.split_at_playhead()
+        return 'break'
 
     def _keyboard_edits_allowed(self):
-        return self.active_section == 'editor' and not isinstance(self.focus_get(),(tk.Entry,tk.Text,tk.Spinbox,ttk.Entry,ttk.Combobox))
+        focus=self.focus_get()
+        if self.active_section!='editor':return False
+        if focus is not None and focus.winfo_toplevel() is not self:return False
+        return not isinstance(focus,(tk.Entry,tk.Text,tk.Spinbox,ttk.Entry,ttk.Combobox,ttk.Spinbox))
 
     def _snapshot(self):
         self._invalidate_preview_audio()
@@ -1157,12 +1170,19 @@ class Studio(tk.Tk):
         self.selected=j;self._refresh_all()
 
     def split_at_playhead(self):
+        if self.exporting:return
+        if self.playing:self.toggle_play()
         detached=getattr(self,'_audio_selected',-1)>=0
         segments,mi=self._selected_audio_items()
         if mi>=0:
-            if mi>=len(segments):return
+            if mi>=len(segments):
+                self._audio_selected=self._music_selected=-1
+                return self.split_at_playhead()
             item=segments[mi];cut=self.playhead-item['position']
-            if not .01<cut<item['duration']-.01:return
+            if not .01<cut<item['duration']-.01:
+                # A stale audio selection must not swallow a valid video split.
+                self._audio_selected=self._music_selected=-1
+                return self.split_at_playhead()
             self._snapshot()
             right=dict(item,position=item['position']+cut,start=item['start']+cut*item.get('speed',1.),duration=item['duration']-cut,fade_in=0.)
             item['duration']=cut;item['fade_out']=0.
@@ -1173,7 +1193,10 @@ class Studio(tk.Tk):
             else:self._music_selected=mi+1
             self._refresh_all();return
         idx, c,local=self.project.clip_at(self.playhead)
-        if c is None:return
+        if c is None:
+            self.status_var.set('Add a clip and move the playhead inside it to split.');return
+        if engine.split_source_position(self.project,idx,self.playhead) is None:
+            self.status_var.set('Move the playhead farther inside a clip to split.');return
         self._snapshot()
         detached_link=getattr(c,'_cazy_audio_detached',False)
         if engine.split_clip(self.project,idx,self.playhead):
@@ -1354,6 +1377,8 @@ class Studio(tk.Tk):
         return max(0,min(self.project.duration,(self.timeline.canvasx(x)-t0)/pps))
 
     def _timeline_click(self,event):
+        # Tk canvases do not automatically take keyboard focus from Entry/Text.
+        self.timeline.focus_set()
         self._timeline_edit=None
         t0,pps=self._timeline_params()
         x=self.timeline.canvasx(event.x)
@@ -1557,6 +1582,7 @@ class Studio(tk.Tk):
 
     def _monitor_press(self,event):
         if self.exporting:return
+        if hasattr(self,'preview_label'):self.preview_label.focus_set()
         self._canvas_drag=self._caption_drag=self._caption_resize=None
         if not self._canvas_edit or self.project.canvas_mode!='blur':return self._caption_press(event)
         selected=getattr(self,'_monitor_selection','frame')
