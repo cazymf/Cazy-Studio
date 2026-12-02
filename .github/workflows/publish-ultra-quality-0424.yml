@@ -1,4 +1,4 @@
-name: Publish Cazy Studio v0.4.24 Ultra Quality Engine
+name: Publish Cazy Studio v0.4.24 Ultra Quality Engine + Timeline Export Fix
 on:
   push:
     branches: [main]
@@ -92,4 +92,4 @@ jobs:
           gh release create v0.4.24 release/out/Cazy_Studio_v0_4_24_Update.zip \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title 'Cazy Studio v0.4.24 — Ultra Quality Engine' \
-            --notes 'Ultra Quality Editor: source-level foreground FX, independent blurred background and clean captions, lossless FFV1 segments and single final H.264 encode, NVENC HQ or CPU fallback, nine enhancement controls, four quality presets, TikTok 12/20/35 Mbps export profiles, A/B full-resolution option and template compatibility. Neural AI modes retain their existing path.' --latest
+            --notes 'Ultra Quality Editor: source-level foreground FX, independent blurred background and clean captions, lossless FFV1 segments and single final H.264 encode, NVENC HQ or CPU fallback, nine enhancement controls, four quality presets, TikTok 12/20/35 Mbps export profiles, A/B full-resolution option and template compatibility. Quality Lab defaults to edited timeline export when opened from the Editor. Neural AI modes retain their existing path.' --latest

@@ -29,7 +29,7 @@ class EditorTemplates(unittest.TestCase):
         engine.template_apply(q,'TikTok',data)
         self.assertEqual((q.width,q.height,q.fps),(1080,1920,60))
         self.assertEqual((q.canvas_mode,q.canvas_blur,q.canvas_brightness),('blur',43,72))
-        self.assertEqual((q.render_pipeline,q.render_sampling,q.render_quality,q.crf),('RIFE AI + Anime','Balanced (60 FPS)','Balanced',23))
+        self.assertEqual((q.render_pipeline,q.render_sampling,q.render_quality,q.crf),('RIFE AI + Anime','Balanced (60 FPS)','Balanced',engine.TEMPLATE_QUALITIES['Balanced']))
         self.assertEqual(q._cazy_visual_fx,p._cazy_visual_fx)
         q._cazy_visual_fx[0]['amount']=99
         self.assertEqual(data['effects'][0]['amount'],25)

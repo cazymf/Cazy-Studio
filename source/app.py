@@ -1655,9 +1655,15 @@ class Studio(tk.Tk):
     def open_update_center(self):
         update_center.open_update_center(self)
 
+    def _quality_editor_project(self):
+        if not self.project.clips:raise ValueError('Add a clip to the Editor timeline first.')
+        return copy.deepcopy(self.project)
+
     def open_quality_lab(self, selected_preset=None, source_path=None):
         editor_context=self.active_section=='editor' and source_path is None
         fx_provider=(lambda: getattr(self.project,'_cazy_visual_fx',[])) if editor_context else None
+        timeline_provider=self._quality_editor_project if editor_context and self.project.clips else None
+        timeline_renderer=_render_editor_pipeline if timeline_provider is not None else None
         # Opening Quality Lab from AutoDirector must show its selected recipe,
         # rather than the last-used or hardcoded default settings.
         if selected_preset is None and self.active_section == 'autodirector':
@@ -1670,6 +1676,10 @@ class Studio(tk.Tk):
             try:
                 if self.quality_lab_window.winfo_exists():
                     self.quality_lab_window.set_editor_fx_provider(fx_provider)
+                    self.quality_lab_window.set_editor_timeline(timeline_provider,timeline_renderer)
+                    if not editor_context:
+                        self.quality_lab_window.timeline_clip=None
+                        self.quality_lab_window.use_timeline_trim.set(False)
                     if editor_context and 0<=self.selected<len(self.project.clips) and self.project.clips[self.selected].kind=='video':
                         clip=self.project.clips[self.selected]
                         self.quality_lab_window.timeline_clip=copy.deepcopy(clip)
@@ -1689,12 +1699,19 @@ class Studio(tk.Tk):
             if clip.kind=='video':
                 preferred=clip.path
                 timeline_clip=copy.deepcopy(clip)
+        if preferred is None and timeline_provider is not None:
+            _,clip,_=self.project.clip_at(self.playhead)
+            clip=clip or self.project.clips[0]
+            if clip.kind=='video':
+                preferred=clip.path
+                timeline_clip=copy.deepcopy(clip)
         if preferred is None:
             for p in self.media_paths:
                 if engine.kind_for(p)=='video' and os.path.isfile(p):
                     preferred=p;break
         self.quality_lab_window=quality_ui.QualityLab(
-            self,preferred,timeline_clip=timeline_clip,selected_preset=selected_preset,editor_fx_provider=fx_provider)
+            self,preferred,timeline_clip=timeline_clip,selected_preset=selected_preset,editor_fx_provider=fx_provider,
+            editor_timeline_provider=timeline_provider,editor_timeline_renderer=timeline_renderer)
 
     def _close_cached_capture(self):
         # A worker thread owns the video capture. Never release it on the UI thread.
@@ -2567,6 +2584,9 @@ def _render_editor_ultra(project,output,mode,report,cancel):
     ff=str(ff)
     total=max(.001,float(project.duration));elapsed=0.
     output=str(Path(output).resolve())
+    if any(os.path.normcase(output)==os.path.normcase(str(Path(c.path).resolve())) for c in project.clips):
+        raise ValueError('Choose an output different from the original footage.')
+    Path(output).parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='cazy_ultra_') as scratch:
         folder=Path(scratch);parts=[]
         for i,clip in enumerate(project.clips):

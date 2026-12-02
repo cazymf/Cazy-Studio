@@ -16,7 +16,8 @@ import engine
 BG='#0b101c';CARD='#141d2d';CARD2='#1c273a';TEXT='#edf3ff';MUTED='#92a4bd';ACCENT='#9b7cff';ACCENT2='#5abacb';GREEN='#50d2a3'
 
 class QualityLab(tk.Toplevel):
-    def __init__(self, master, suggested_path=None, timeline_clip=None, selected_preset=None, editor_fx_provider=None):
+    def __init__(self, master, suggested_path=None, timeline_clip=None, selected_preset=None, editor_fx_provider=None,
+                 editor_timeline_provider=None,editor_timeline_renderer=None):
         super().__init__(master)
         self.title(f'Cazy Studio • Quality Lab v{APP_VERSION}')
         self.geometry('1100x880')
@@ -27,6 +28,9 @@ class QualityLab(tk.Toplevel):
         self.timeline_clip=copy.deepcopy(timeline_clip) if timeline_clip is not None else None
         self.use_timeline_trim=tk.BooleanVar(value=bool(timeline_clip))
         self.editor_fx_provider=editor_fx_provider
+        self.editor_timeline_provider=editor_timeline_provider
+        self.editor_timeline_renderer=editor_timeline_renderer
+        self.export_editor_timeline=tk.BooleanVar(value=editor_timeline_provider is not None)
         self.include_editor_fx=tk.BooleanVar(value=editor_fx_provider is not None)
         self.options=quality.QualitySettings()
         self.busy=False
@@ -117,6 +121,13 @@ class QualityLab(tk.Toplevel):
             command=self.refresh_editor_fx,bg=CARD,fg=GREEN,selectcolor=CARD2,activebackground=CARD,
             activeforeground=GREEN,highlightthickness=0,anchor='w')
         self.editor_fx_toggle.pack(fill='x',pady=(2,0))
+        self.editor_timeline_toggle=tk.Checkbutton(source,text='Export EDITED timeline (cuts, canvas, text, FX and Editor render settings)',
+            variable=self.export_editor_timeline,command=self._refresh_editor_timeline,
+            bg=CARD,fg=GREEN,selectcolor=CARD2,activebackground=CARD,activeforeground=GREEN,highlightthickness=0,anchor='w')
+        self.editor_timeline_toggle.pack(fill='x',pady=(4,0))
+        self.editor_timeline_label=self.label(source,'',MUTED,9)
+        self.editor_timeline_label.pack(fill='x')
+        self._refresh_editor_timeline()
         self.refresh_editor_fx()
         body=tk.Frame(self,bg=BG)
         body.pack(fill='both',expand=True,padx=19)
@@ -293,6 +304,19 @@ class QualityLab(tk.Toplevel):
             from tkinter import messagebox
             messagebox.showerror('Video quality inspector', str(exc), parent=self)
 
+    def set_editor_timeline(self,provider,renderer):
+        self.editor_timeline_provider=provider
+        self.editor_timeline_renderer=renderer
+        self.export_editor_timeline.set(provider is not None)
+        self._refresh_editor_timeline()
+
+    def _refresh_editor_timeline(self):
+        available=self.editor_timeline_provider is not None and self.editor_timeline_renderer is not None
+        self.editor_timeline_toggle.configure(state='normal' if available else 'disabled')
+        if not available:self.export_editor_timeline.set(False)
+        self.editor_timeline_label.configure(text=('Edited timeline export uses Editor settings; Lab controls and A/B preview are source-only.'
+            if self.export_editor_timeline.get() else 'Source-only enhancement: no Editor canvas or captions.'))
+
     def set_editor_fx_provider(self,provider):
         self.editor_fx_provider=provider
         self.include_editor_fx.set(provider is not None)
@@ -319,6 +343,8 @@ class QualityLab(tk.Toplevel):
     def choose(self):
         path=filedialog.askopenfilename(parent=self,title='Select high-FPS source footage',filetypes=[('Video files','*.mp4 *.mov *.mkv *.avi *.webm *.m4v'),('All files','*.*')])
         if path:
+            self.export_editor_timeline.set(False)
+            self._refresh_editor_timeline()
             self.timeline_clip=None
             self.use_timeline_trim.set(False)
             self.include_editor_fx.set(False)
@@ -650,15 +676,34 @@ class QualityLab(tk.Toplevel):
             pass
 
     def export(self,sample=False):
-        if not self.path or self.busy:return
-        try:opts=self._collect();fx_stack=self._editor_fx_stack()
+        if self.busy:return
+        edited=self.export_editor_timeline.get()
+        project=None
+        try:
+            if edited:
+                if self.editor_timeline_provider is None or self.editor_timeline_renderer is None:
+                    raise ValueError('Reopen Quality Lab from the Editor to export the edited timeline.')
+                project=self.editor_timeline_provider()
+                renderer=self.editor_timeline_renderer
+                if sample:
+                    left=3.;clips=[]
+                    for clip in project.clips:
+                        if left<.08:break
+                        if clip.duration>left:clip.end=clip.start+left*clip.speed
+                        clips.append(clip);left-=clip.duration
+                    project.clips=clips
+                    if not clips:raise ValueError('No edited clips available for sample.')
+                opts=None;fx_stack=[]
+            else:
+                if not self.path:return
+                opts=self._collect();fx_stack=self._editor_fx_stack()
         except Exception as exc:messagebox.showerror('Settings',str(exc),parent=self);return
-        suggested=Path(self.path).stem+('_test_3s' if sample else '_CazyQuality')+'.mp4'
+        suggested=(('Cazy_Edited_Timeline' if edited else Path(self.path).stem)+('_test_3s' if sample else '_CazyQuality')+'.mp4')
         target=filedialog.asksaveasfilename(parent=self,title='Export enhanced MP4',initialfile=suggested,defaultextension='.mp4',filetypes=[('MP4 video','*.mp4')])
         if not target:return
-        self._save_last_used()
+        if not edited:self._save_last_used()
         source_path=str(self.path)
-        self.busy=True;self.cancel.clear();self.status.set('Preparing enhancement pipeline…')
+        self.busy=True;self.cancel.clear();self.status.set('Preparing edited timeline…' if edited else 'Preparing enhancement pipeline…')
         self.progress_bar['value']=0
         self.progress_title.set('0%  •  Preparing')
         self.render_popup_progress.set(0.)
@@ -668,11 +713,15 @@ class QualityLab(tk.Toplevel):
         self.render_popup_cancel.configure(state='normal')
         def work():
             try:
-                result=quality.render_quality(source_path,target,opts,
-                              lambda s:self.jobs.put(('status',s)),self.cancel,sample,
-                              root=str(Path(__file__).resolve().parent),
-                              progress=lambda pct,stage,done,total:self.jobs.put(('render_progress',pct,stage,done,total)),
-                              visual_fx_stack=fx_stack)
+                if edited:
+                    result=renderer(project,target,project.render_pipeline,project.render_sampling,
+                        lambda stage,cur,total:self.jobs.put(('render_progress',100*cur/max(1,total),stage,None,None)),self.cancel)
+                else:
+                    result=quality.render_quality(source_path,target,opts,
+                                  lambda s:self.jobs.put(('status',s)),self.cancel,sample,
+                                  root=str(Path(__file__).resolve().parent),
+                                  progress=lambda pct,stage,done,total:self.jobs.put(('render_progress',pct,stage,done,total)),
+                                  visual_fx_stack=fx_stack)
                 self.jobs.put(('export',result))
             except Exception as exc:self.jobs.put(('error',str(exc)))
         threading.Thread(target=work,daemon=True).start()

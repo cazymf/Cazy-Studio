@@ -35,6 +35,49 @@ class UltraTests(unittest.TestCase):
         for name in ('Natural Clean','TikTok Ultra','Anime Ultra','Maximum Detail'):
             self.assertTrue(ns['visual_fx_profile'](name))
 
+    def test_quality_lab_timeline_routing(self):
+        studio_tree=ast.parse((ROOT/'source'/'app.py').read_text(encoding='utf-8'))
+        studio=next(n for n in studio_tree.body if isinstance(n,ast.ClassDef) and n.name=='Studio')
+        methods={n.name:ast.unparse(n) for n in studio.body if isinstance(n,ast.FunctionDef)}
+        self.assertIn('editor_timeline_provider=timeline_provider',methods['open_quality_lab'])
+        self.assertIn('copy.deepcopy(self.project)',methods['_quality_editor_project'])
+        lab_tree=ast.parse((ROOT/'source'/'quality_ui.py').read_text(encoding='utf-8'))
+        lab=next(n for n in lab_tree.body if isinstance(n,ast.ClassDef) and n.name=='QualityLab')
+        export=next(n for n in lab.body if isinstance(n,ast.FunctionDef) and n.name=='export')
+        code=ast.unparse(export)
+        self.assertIn('self.editor_timeline_provider()',code)
+        self.assertIn('renderer(project, target, project.render_pipeline',code)
+        self.assertIn('quality.render_quality(source_path',code)
+
+    @unittest.skipUnless(FF,'requires FFmpeg')
+    def test_real_trimmed_video_canvas_caption(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            # Three seconds of distinct source content; only middle green section should export.
+            src=folder/'source.mp4'
+            subprocess.run([FF,'-loglevel','error','-y','-f','lavfi','-i','color=red:s=320x180:r=30:d=1',
+                '-f','lavfi','-i','color=green:s=320x180:r=30:d=1','-f','lavfi','-i','color=blue:s=320x180:r=30:d=1',
+                '-filter_complex','[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]','-map','[v]','-c:v','libx264',str(src)],check=True)
+            p=engine.Project(width=1080,height=1920,fps=60,canvas_mode='blur',render_quality='TikTok Optimized')
+            p._cazy_visual_fx=[{'name':'Adaptive Color Enhancement','amount':20}]
+            c=engine.Clip(str(src),'video',start=1.1,end=1.6,caption='TRIMMED',caption_y=.15,caption_scale=2)
+            p.clips=[c]
+            out=folder/'segment.mkv'
+            cmd=ns['ultra_segment_command'](FF,p,c,engine.probe(c.path),folder,out,30,0)
+            subprocess.run(cmd,check=True,capture_output=True,cwd=folder,timeout=90)
+            final=folder/'final.mp4'
+            subprocess.run([FF,'-loglevel','error','-y','-i',str(out),*ns['ultra_encode_args'](p,False),str(final)],check=True,timeout=90)
+            info=engine.probe(str(final))
+            self.assertEqual((info.width,info.height,info.fps),(1080,1920,60))
+            self.assertAlmostEqual(info.duration,.5,delta=.04)
+            for at in ('0.05','0.4'):
+                png=folder/'frame.png'
+                subprocess.run([FF,'-loglevel','error','-y','-ss',at,'-i',str(final),'-frames:v','1',str(png)],check=True)
+                im=Image.open(png).convert('RGB')
+                r,g,b=im.getpixel((540,960));self.assertGreater(g,max(r,b)+30)
+                r,g,b=im.getpixel((10,10));self.assertGreater(g,max(r,b)+20)
+                self.assertGreater(max(min(pixel) for pixel in im.crop((250,200,830,400)).getdata()),200)
+
     @unittest.skipUnless(FF,'requires FFmpeg')
     def test_lossless_composition_and_final_encode(self):
         with tempfile.TemporaryDirectory() as d:
