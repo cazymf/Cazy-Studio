@@ -162,6 +162,7 @@ class Studio(tk.Tk):
         editmenu.add_command(label='Duplicate Clip             Ctrl+D', command=self.duplicate_clip)
         editmenu.add_command(label='Remove Selected           Delete', command=self.remove_clip)
         menu.add_cascade(label='File', menu=filemenu)
+        editmenu.add_command(label='Vector Motion Blur (RSMB-style)...',command=self.open_vector_motion)
         menu.add_cascade(label='Edit', menu=editmenu)
         templates=tk.Menu(menu,tearoff=0)
         templates.add_command(label='Save Current Setup as Template...',command=self.save_editor_template)
@@ -531,6 +532,42 @@ class Studio(tk.Tk):
             return
         self._refresh_all()
 
+    def open_vector_motion(self):
+        if self.exporting:return
+        cfg=engine.vector_motion_validate(self.project.vector_motion)
+        win=tk.Toplevel(self);win.title('Cazy Vector Motion Blur • RSMB-style')
+        win.configure(bg=CARD);win.geometry('510x700');win.transient(self);win.grab_set()
+        self._label(win,'VECTOR MOTION BLUR',15,ACCENT2,True).pack(anchor='w',padx=18,pady=(14,4))
+        tk.Label(win,text='Dense optical flow • directional sampling • CPU processing. Applied to gameplay before canvas and captions. Still-frame previews do not show this temporal effect.',bg=CARD,fg=MUTED,wraplength=470,justify='left').pack(anchor='w',padx=18,pady=(0,8))
+        preset=tk.StringVar(value='Custom')
+        ttk.Combobox(win,textvariable=preset,values=tuple(engine.VECTOR_MOTION_PRESETS)+('Custom',),state='readonly').pack(fill='x',padx=18)
+        vars={}
+        for k in ('enabled','scene_guard','edge_protection'):vars[k]=tk.BooleanVar(value=cfg[k])
+        for k,label in (('enabled','Enable vector motion blur'),('scene_guard','Scene-cut protection'),('edge_protection','Protect outer screen edges (approximate HUD mask)')):
+            tk.Checkbutton(win,text=label,variable=vars[k],bg=CARD,fg=TEXT,selectcolor=CARD2,activebackground=CARD,activeforeground=TEXT).pack(anchor='w',padx=18)
+        for k,label,lo,hi in (('amount','Blur amount (%)',0,200),('shutter','Shutter angle (degrees)',0,360),
+                ('sensitivity','Motion sensitivity',0,100),('max_distance','Maximum blur length (px at 1920 long edge)',1,120),
+                ('ghost_guard','Motion confidence / ghosting reduction',0,100)):
+            vars[k]=tk.DoubleVar(value=cfg[k])
+            tk.Scale(win,label=label,from_=lo,to=hi,orient='horizontal',variable=vars[k],resolution=1,bg=CARD,fg=TEXT,highlightthickness=0).pack(fill='x',padx=18)
+        self._label(win,'Motion estimation quality',9,MUTED).pack(anchor='w',padx=18,pady=(4,0))
+        vars['quality']=tk.StringVar(value=cfg['quality'])
+        ttk.Combobox(win,textvariable=vars['quality'],values=('Fast','Balanced','High','Ultra'),state='readonly').pack(fill='x',padx=18)
+        def load(*args):
+            if preset.get()!='Custom':
+                for key,value in engine.VECTOR_MOTION_PRESETS[preset.get()].items():vars[key].set(value)
+        preset.trace_add('write',load)
+        def apply():
+            try:
+                result=engine.vector_motion_validate({k:v.get() for k,v in vars.items()})
+                self._snapshot();self.project.vector_motion=result
+                self._refresh_all()
+                self.status_var.set('Vector motion saved • '+('enabled for Editor HQ export' if engine.vector_motion_active(self.project) else 'disabled'))
+                win.destroy()
+            except Exception as exc:messagebox.showerror('Vector Motion Blur',str(exc),parent=win)
+        self._button(win,'APPLY MOTION SETTINGS',apply,True).pack(fill='x',padx=18,pady=(12,4))
+        self._label(win,'Test with Quality Lab → Export edited timeline → 3s sample.',9,MUTED).pack(anchor='w',padx=18)
+
     def open_visual_fx(self):
         idx,clip,local=self.project.clip_at(self.playhead)
         if clip is None and self.project.clips:
@@ -705,6 +742,7 @@ class Studio(tk.Tk):
             self._refresh_all();self.status_var.set(f'Visual FX stack saved • {len(clean)} effects on video track')
             close()
         self._button(left,'APPLY FX TO VIDEO TRACK',apply,True).pack(side='bottom',fill='x',padx=10,pady=10)
+        self._button(left,'Vector Motion Blur...',self.open_vector_motion,small=True).pack(side='bottom',fill='x',padx=10,pady=3)
         self._button(left,'Cancel',close,small=True).pack(side='bottom',fill='x',padx=10)
         win.protocol('WM_DELETE_WINDOW',close)
         for name in profiles:
@@ -2597,9 +2635,19 @@ def _render_editor_ultra(project,output,mode,report,cancel):
                 path=folder/f'clip{i:05d}.mkv'
                 label=f'Lossless composition • clip {i+1}/{len(project.clips)}'
                 report(label,70*elapsed/total,100)
-                cmd=quality_engine.ultra_segment_command(ff,project,clip,engine.probe(clip.path),folder,path,frames,i)
+                info=engine.probe(clip.path)
+                motion_path=None
+                motion=engine.vector_motion_active(project) and clip.kind=='video'
+                if motion:
+                    motion_path=folder/f'vector{i:05d}.mkv'
+                    motion_label=f'Vector Motion Blur • clip {i+1}/{len(project.clips)}'
+                    report(motion_label,70*elapsed/total,100)
+                    quality_engine.render_vector_motion_clip(ff,project,clip,info,motion_path,frames,cancel,
+                        progress=lambda f,e=elapsed,n=duration,l=motion_label:report(l,70*min(total,e+n*.65*f)/total,100))
+                cmd=quality_engine.ultra_segment_command(ff,project,clip,info,folder,path,frames,i,motion_path)
                 quality_engine._run(cmd,None,cancel,cwd=folder,ffmpeg_duration=frames/project.fps,
-                    ffmpeg_fps=project.fps,on_progress=lambda f,d,t,e=elapsed,n=duration,l=label:report(l,70*min(total,e+n*f)/total,100))
+                    ffmpeg_fps=project.fps,on_progress=lambda f,d,t,e=elapsed,n=duration,l=label,m=motion:report(l,70*min(total,e+n*(.65+.35*f if m else f))/total,100))
+                if motion_path:motion_path.unlink(missing_ok=True)
                 parts.append((path,frames))
             elapsed+=duration
         if not parts:raise RuntimeError('No exportable frames.')
@@ -2633,6 +2681,7 @@ def _render_editor_pipeline(project,output,mode,sampling,report,cancel):
     if mode not in _EDITOR_RENDER_MODES:raise ValueError('Unknown editor processing pipeline')
     if mode in ('NVIDIA Fast','Standard editor'):
         return _render_editor_ultra(project,output,mode,report,cancel)
+    if engine.vector_motion_active(project):raise ValueError('Vector Motion Blur currently requires NVIDIA Fast or Standard editor. Neural pipelines are not supported yet.')
     if project.render_quality in engine.TIKTOK_BITRATES:
         raise ValueError('Use NVIDIA Fast or Standard editor for TikTok bitrate profiles. Neural modes retain their existing render pipeline.')
     fx=getattr(project,'_cazy_visual_fx',[])

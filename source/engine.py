@@ -167,6 +167,7 @@ class Project:
     render_quality: str = 'High'
     template_clip_defaults: dict = field(default_factory=dict)
     template_name: str = ''
+    vector_motion: dict = field(default_factory=dict)
 
     @property
     def duration(self) -> float:
@@ -204,6 +205,34 @@ TEMPLATE_SAMPLING=('Fast (30 FPS)','Balanced (60 FPS)','Every output frame')
 TEMPLATE_STYLE_FIELDS=('caption_x','caption_y','caption_scale','foreground_scale','foreground_x','foreground_y')
 
 
+VECTOR_MOTION_PRESETS={
+    'Off': dict(enabled=False,amount=85,shutter=270,sensitivity=70,max_distance=32,ghost_guard=80,quality='High',scene_guard=True,edge_protection=False),
+    'Smooth': dict(enabled=True,amount=40,shutter=180,sensitivity=50,max_distance=20,ghost_guard=85,quality='Balanced',scene_guard=True,edge_protection=False),
+    'TikTok Silky': dict(enabled=True,amount=85,shutter=270,sensitivity=70,max_distance=40,ghost_guard=80,quality='High',scene_guard=True,edge_protection=False),
+    'Anime Ultra': dict(enabled=True,amount=120,shutter=360,sensitivity=85,max_distance=56,ghost_guard=80,quality='Ultra',scene_guard=True,edge_protection=False),
+    'Extreme': dict(enabled=True,amount=180,shutter=360,sensitivity=95,max_distance=80,ghost_guard=60,quality='Ultra',scene_guard=True,edge_protection=False),
+}
+
+
+def vector_motion_validate(raw):
+    if not isinstance(raw,dict):raise ValueError('Invalid vector motion settings.')
+    data=dict(VECTOR_MOTION_PRESETS['Off'])
+    for k,lo,hi in (('amount',0,200),('shutter',0,360),('sensitivity',0,100),
+                    ('max_distance',1,120),('ghost_guard',0,100)):
+        value=float(raw.get(k,data[k]))
+        if not math.isfinite(value) or not lo<=value<=hi:raise ValueError('Invalid motion '+k)
+        data[k]=value
+    for k in ('enabled','scene_guard','edge_protection'):data[k]=bool(raw.get(k,data[k]))
+    data['quality']=raw.get('quality',data['quality'])
+    if data['quality'] not in ('Fast','Balanced','High','Ultra'):raise ValueError('Invalid motion quality.')
+    return data
+
+
+def vector_motion_active(project):
+    data=vector_motion_validate(getattr(project,'vector_motion',{}))
+    return data['enabled'] and data['amount']>0 and data['shutter']>0
+
+
 def template_capture(project,clip=None,include_caption=False):
     defaults=Clip('','image')
     style={key:getattr(clip,key) if clip is not None else project.template_clip_defaults.get(key,getattr(defaults,key))
@@ -214,7 +243,8 @@ def template_capture(project,clip=None,include_caption=False):
         'format':{'width':project.width,'height':project.height,'fps':project.fps},
         'canvas':{'mode':project.canvas_mode,'blur':project.canvas_blur,'brightness':project.canvas_brightness},
         'render':{'pipeline':project.render_pipeline,'sampling':project.render_sampling,'quality':project.render_quality},
-        'style':style,'effects':copy.deepcopy(getattr(project,'_cazy_visual_fx',[]))})
+        'style':style,'effects':copy.deepcopy(getattr(project,'_cazy_visual_fx',[])),
+        'vector_motion':vector_motion_validate(project.vector_motion)})
 
 
 def template_validate(raw):
@@ -242,7 +272,7 @@ def template_validate(raw):
     return {'version':1,'format':{'width':int(w),'height':int(h),'fps':int(fps)},
             'canvas':{'mode':c['mode'],'blur':number(c.get('blur',50),0,100),'brightness':number(c.get('brightness',85),0,150)},
             'render':{key:r[key] for key in ('pipeline','sampling','quality')},
-            'style':style,'effects':copy.deepcopy(effects)}
+            'style':style,'effects':copy.deepcopy(effects),'vector_motion':vector_motion_validate(raw.get('vector_motion',{}))}
 
 
 def template_apply_clip(clip,style):
@@ -260,6 +290,7 @@ def template_apply(project,name,raw):
     project.crf=TEMPLATE_QUALITIES[project.render_quality]
     project._cazy_visual_fx=copy.deepcopy(data['effects'])
     project.template_clip_defaults=copy.deepcopy(data['style'])
+    project.vector_motion=copy.deepcopy(data['vector_motion'])
     project.template_name=str(name)
     for clip in project.clips:template_apply_clip(clip,project.template_clip_defaults)
 

@@ -3626,7 +3626,129 @@ def ultra_encode_args(project,hardware):
                  '-color_range','tv','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
 
 
-def ultra_clip_graph(project,clip,info,folder,caption=False):
+def vector_motion_frame(previous,current,settings):
+    """Dense forward/backward optical flow, then sample CURRENT image along
+    the displacement field. No temporal frame-color blending."""
+    import cv2
+    import numpy as np
+    cfg=engine.vector_motion_validate(settings)
+    if previous is None or not cfg['enabled'] or not cfg['amount'] or not cfg['shutter']:
+        return current
+    if previous.shape!=current.shape:return current
+    h,w=current.shape[:2]
+    limit,samples,levels,winsize,iters={'Fast':(480,5,3,15,2),'Balanced':(720,9,3,19,3),
+        'High':(960,13,4,21,3),'Ultra':(1280,19,5,25,4)}[cfg['quality']]
+    factor=min(1.,limit/max(w,h))
+    sw,sh=max(16,round(w*factor)),max(16,round(h*factor))
+    def gray(frame):
+        return cv2.resize(cv2.cvtColor(frame,cv2.COLOR_RGB2GRAY),(sw,sh),interpolation=cv2.INTER_AREA)
+    a,b=gray(previous),gray(current)
+    if np.array_equal(a,b):return current
+    opts=dict(pyr_scale=.5,levels=levels,winsize=winsize,iterations=iters,poly_n=7 if cfg['quality']=='Ultra' else 5,
+              poly_sigma=1.5 if cfg['quality']=='Ultra' else 1.2,flags=0)
+    # Backward flow maps each current pixel to its corresponding previous position.
+    back=cv2.calcOpticalFlowFarneback(b,a,None,**opts)
+    fwd=cv2.calcOpticalFlowFarneback(a,b,None,**opts)
+    yy,xx=np.mgrid[:sh,:sw].astype(np.float32)
+    mx,my=xx+back[...,0],yy+back[...,1]
+    valid=(mx>=0)&(mx<=sw-1)&(my>=0)&(my<=sh-1)
+    warped=cv2.remap(a,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+    error=np.abs(warped.astype(np.float32)-b.astype(np.float32))
+    if cfg['scene_guard']:
+        # A cut produces widespread error even after motion compensation.
+        hist_a=cv2.calcHist([a],[0],None,[32],[0,256]);hist_b=cv2.calcHist([b],[0],None,[32],[0,256])
+        hist_a/=max(1,a.size);hist_b/=max(1,b.size)
+        hist_delta=float(cv2.compareHist(hist_a,hist_b,cv2.HISTCMP_BHATTACHARYYA))
+        raw_delta=float(np.mean(np.abs(a.astype(np.float32)-b.astype(np.float32))))
+        if raw_delta>18 and (hist_delta>.50 or float(np.mean(error))>34 or float(np.mean(error>45))>.52):return current
+    rev=cv2.remap(fwd,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+    cycle=np.linalg.norm(back+rev,axis=2)
+    speed=np.linalg.norm(back,axis=2)
+    guard=cfg['ghost_guard']/100
+    conf=np.exp(-cycle/(.8+speed*.18+1e-6))*np.exp(-error/(15+30*(1-guard)))
+    conf=(1-guard)+guard*conf
+    conf*=valid.astype(np.float32)
+    # Suppress tiny numerical flow and avoid adding blur to static details.
+    threshold=.15+(1-cfg['sensitivity']/100)*1.5
+    conf*=np.clip((speed-threshold)/max(.5,threshold),0,1)
+    field=back*conf[...,None]
+    field=cv2.resize(field,(w,h),interpolation=cv2.INTER_LINEAR)
+    field[...,0]*=w/sw;field[...,1]*=h/sh
+    field*=cfg['amount']/100*cfg['shutter']/360
+    radius=cfg['max_distance']*max(w,h)/1920
+    mag=np.linalg.norm(field,axis=2)
+    field*=np.minimum(1.,radius/np.maximum(mag,1e-6))[...,None]
+    if cfg['edge_protection']:
+        # Manual safe-edge mask, not semantic HUD recognition.
+        ry,rx=np.mgrid[:h,:w].astype(np.float32)
+        mask=np.minimum(np.minimum(rx,w-1-rx)/max(1,w*.12),np.minimum(ry,h-1-ry)/max(1,h*.12))
+        field*=np.clip((mask-.45)/.55,0,1)[...,None]
+    if float(np.max(np.abs(field)))<.1:return current
+    yy,xx=np.mgrid[:h,:w].astype(np.float32)
+    acc=np.zeros(current.shape,np.float32)
+    for t in np.linspace(-.5,.5,samples,dtype=np.float32):
+        acc+=cv2.remap(current,xx+field[...,0]*t,yy+field[...,1]*t,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+    return np.clip(np.rint(acc/samples),0,255).astype(np.uint8)
+
+
+def render_vector_motion_clip(ff,project,clip,info,output,frames,cancel,progress=None):
+    """Read exact edited source range at timeline FPS and write a lossless
+    foreground stream. The original footage is retained for audio/background."""
+    try:
+        import numpy as np
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError('Vector Motion Blur requires OpenCV and NumPy. Repair the Cazy Studio Python setup.') from exc
+    cfg=engine.vector_motion_validate(project.vector_motion)
+    w,h=int(info.width),int(info.height)
+    if min(w,h)<=0:raise ValueError('Cannot determine source video dimensions.')
+    ff=str(ff);output=str(Path(output).resolve())
+    vf=f'setpts=(PTS-STARTPTS)/{clip.speed:.9g},fps={project.fps},scale={w}:{h}:flags=lanczos,format=rgb24'
+    base=[ff,'-hide_banner','-loglevel','error','-nostdin','-y']
+    dec=base+['-ss',f'{clip.start:.9f}','-t',f'{clip.end-clip.start:.9f}','-i',str(Path(clip.path).resolve()),
+              '-map','0:v:0','-an','-sn','-dn','-vf',vf,'-frames:v',str(frames),'-f','rawvideo','-pix_fmt','rgb24','-']
+    enc=base+['-f','rawvideo','-pixel_format','rgb24','-video_size',f'{w}x{h}','-framerate',str(project.fps),'-i','-',
+              '-an','-c:v','ffv1','-level','3','-pix_fmt','bgr0',output]
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with tempfile.TemporaryFile() as de, tempfile.TemporaryFile() as ee:
+        reader=writer=None
+        try:
+            reader=subprocess.Popen(dec,stdout=subprocess.PIPE,stderr=de,stdin=subprocess.DEVNULL,creationflags=flags)
+            writer=subprocess.Popen(enc,stdin=subprocess.PIPE,stderr=ee,stdout=subprocess.DEVNULL,creationflags=flags)
+            previous=last=None
+            size=w*h*3
+            for i in range(frames):
+                if cancel is not None and cancel.is_set():raise RuntimeError('Cancelled by user.')
+                raw=reader.stdout.read(size)
+                if len(raw)==size:
+                    current=np.frombuffer(raw,dtype=np.uint8).reshape(h,w,3)
+                    last=vector_motion_frame(previous,current,cfg)
+                    previous=current
+                elif len(raw) or last is None:
+                    raise RuntimeError('Vector motion decoder produced an incomplete frame.')
+                else:
+                    if reader.wait()!=0:raise RuntimeError('Vector motion decoder failed.')
+                    # Only a rounding-short source tail is padded, never restart source.
+                    last=previous
+                writer.stdin.write(last.tobytes())
+                if progress:progress((i+1)/frames)
+            reader.stdout.close()
+            if reader.wait()!=0:raise RuntimeError('Vector motion decoder failed.')
+            writer.stdin.close()
+            if writer.wait()!=0:raise RuntimeError('Vector motion lossless encoder failed.')
+        except BrokenPipeError as exc:
+            ee.seek(0);raise RuntimeError('Vector motion encoder: '+ee.read().decode(errors='replace')[-1000:]) from exc
+        finally:
+            for proc in (reader,writer):
+                if proc is not None:
+                    if proc.poll() is None:proc.kill()
+                    proc.wait()
+                    for stream in (proc.stdin,proc.stdout):
+                        if stream is not None and not stream.closed:stream.close()
+    return output
+
+
+def ultra_clip_graph(project,clip,info,folder,caption=False,motion_source=False):
     """Source -> independent foreground FX / background -> canvas -> caption.
     SDR output. Avoid a lossy video master between the processing stages."""
     w,h,fps=project.width,project.height,project.fps
@@ -3635,6 +3757,8 @@ def ultra_clip_graph(project,clip,info,folder,caption=False):
     source=(f'[0:v]setpts=(PTS-STARTPTS)/{speed:.9g},fps={fps},'
             f'scale=iw:ih:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv,'
             'setsar=1,format=yuv444p')
+    motion=('[1:v]setpts=PTS-STARTPTS,'+
+            'scale=iw:ih:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv444p') if motion_source else None
     if project.canvas_mode=='blur':
         fw,fh,x,y=engine.canvas_geometry(info.width,info.height,w,h,clip)
         bw,bh=engine.canvas_background_size(w,h)
@@ -3646,31 +3770,35 @@ def ultra_clip_graph(project,clip,info,folder,caption=False):
         bg+=f",lutyuv=y='clip((val-16)*{gain:.6f}+16,16,235)',scale={w}:{h}:flags=bilinear"
         fg=(fx+',' if fx else '')+f'scale={fw}:{fh}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p'
         graph=source+';'
-        graph=source+',split=2[bgsrc][fgsrc];[bgsrc]'+bg+'[bg];[fgsrc]'+fg+'[fg];'+f'[bg][fg]overlay=x={x}:y={y}:shortest=1[vbase]'
+        if motion_source:
+            graph=source+','+bg+'[bg];'+motion+','+fg+'[fg];'+f'[bg][fg]overlay=x={x}:y={y}:shortest=1[vbase]'
+        else:
+            graph=source+',split=2[bgsrc][fgsrc];[bgsrc]'+bg+'[bg];[fgsrc]'+fg+'[fg];'+f'[bg][fg]overlay=x={x}:y={y}:shortest=1[vbase]'
     else:
-        graph=source+','+(fx+',' if fx else '')+(
+        graph=(motion if motion_source else source)+','+(fx+',' if fx else '')+(
             f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos+accurate_rnd,'
             f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[vbase]')
     if caption:
-        graph+=';[vbase][1:v]overlay=x=0:y=0:shortest=1[vcomposed]'
+        graph+=f';[vbase][{2 if motion_source else 1}:v]overlay=x=0:y=0:shortest=1[vcomposed]'
     else:graph+=';[vbase]null[vcomposed]'
     return graph+(';[vcomposed]format=yuv420p,'
         'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709[v]')
 
 
-def ultra_segment_command(ff,project,clip,info,folder,output,frames,index):
+def ultra_segment_command(ff,project,clip,info,folder,output,frames,index,motion_path=None):
     folder=Path(folder)
     cmd=[str(ff),'-hide_banner','-loglevel','error','-nostdin','-y','-filter_complex_threads','1']
     if clip.kind=='image':cmd+=['-loop','1','-framerate',str(project.fps)]
     else:cmd+=['-ss',f'{clip.start:.9f}','-t',f'{clip.end-clip.start:.9f}']
     cmd+=['-i',str(Path(clip.path).resolve())]
+    if motion_path:cmd+=['-i',str(Path(motion_path).resolve())]
     caption=bool(clip.caption.strip())
     if caption:
         png=folder/f'caption{index:05d}.png'
         engine._generate_caption_png(clip.caption.strip(),str(png),project.width,project.height,
                                      clip.caption_x,clip.caption_y,clip.caption_scale)
         cmd+=['-loop','1','-framerate',str(project.fps),'-i',str(png.resolve())]
-    graph=ultra_clip_graph(project,clip,info,folder,caption)
+    graph=ultra_clip_graph(project,clip,info,folder,caption,bool(motion_path))
     graph=graph[:-3]+f',tpad=stop_mode=clone:stop_duration={frames/project.fps:.9f}[v]'
     return cmd+['-filter_complex',graph,'-map','[v]','-an','-frames:v',str(frames),
                 '-r',str(project.fps),'-fps_mode','cfr','-c:v','ffv1','-level','3','-pix_fmt','yuv420p',str(Path(output).resolve())]
